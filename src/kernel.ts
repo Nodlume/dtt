@@ -352,34 +352,52 @@ export class Kernel {
 
   #whnf(term: Term, ctx: KernelContext, budget: Budget, depth: number): Term {
     let t = term;
+    let localCtx = ctx;
+    const openedLets: KernelLocal[] = [];
+    const closeLets = (res: Term): Term => {
+      let out = res;
+      for (let i = openedLets.length - 1; i >= 0; i--) {
+        out = substituteLocalDefs(out, openedLets[i]!, budget);
+      }
+      return out;
+    };
+
     for (;;) {
       tick(budget, depth);
       if (t.kind === "let") {
-        t = instantiateMetered(t.body, t.value, () => tickStep(budget));
+        if (isClosed(t.body)) {
+          t = t.body;
+          continue;
+        }
+        const local = this.#open(t, localCtx);
+        const localWithDef: KernelLocal = { name: local.name, type: t.type, value: t.value };
+        openedLets.push(localWithDef);
+        localCtx = [...localCtx, localWithDef];
+        t = instantiateMetered(t.body, fvar(local.name), () => tickStep(budget));
         continue;
       }
       if (t.kind === "fvar") {
         let localVal: Term | undefined;
-        for (let i = ctx.length - 1; i >= 0; i--) {
-          if (ctx[i]!.name === t.name) {
-            localVal = ctx[i]!.value;
+        for (let i = localCtx.length - 1; i >= 0; i--) {
+          if (localCtx[i]!.name === t.name) {
+            localVal = localCtx[i]!.value;
             break;
           }
         }
-        if (localVal === undefined) return t;
+        if (localVal === undefined) return closeLets(t);
         t = localVal;
         continue;
       }
       if (t.kind === "const") {
         const decl = this.#host.get(t.name);
-        if (decl?.kind !== "def") return t;
+        if (decl?.kind !== "def") return closeLets(t);
         t = decl.value;
         continue;
       }
-      if (t.kind !== "app") return t;
+      if (t.kind !== "app") return closeLets(t);
 
       const [head0, args] = spine(t);
-      let head = this.#whnf(head0, ctx, budget, depth + 1);
+      let head = this.#whnf(head0, localCtx, budget, depth + 1);
       if (head.kind === "lam") {
         let used = 0;
         while (head.kind === "lam" && used < args.length) {
@@ -391,13 +409,13 @@ export class Kernel {
         continue;
       }
       if (head.kind === "const") {
-        const reduced = this.#iota(head, args, ctx, budget, depth + 1);
+        const reduced = this.#iota(head, args, localCtx, budget, depth + 1);
         if (reduced) {
           t = reduced;
           continue;
         }
       }
-      if (head === head0) return t;
+      if (head === head0) return closeLets(t);
       t = app(head, ...args);
     }
   }

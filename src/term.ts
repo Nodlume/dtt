@@ -561,6 +561,11 @@ function shiftLooseBVars(term: Term, delta: number, cutoff = 0, onVisit?: () => 
     }
     onVisit?.();
     const t = f.node;
+    const tBound = boundDepth.get(t);
+    if (tBound !== undefined && tBound <= f.depth) {
+      out.push(t);
+      continue;
+    }
     switch (t.kind) {
       case "bvar":
         out.push(t.index >= f.depth ? markCanonical({ kind: "bvar", index: t.index + delta }) : t);
@@ -929,6 +934,11 @@ export function instantiateMetered(root: Term, valTerm: Term, onVisit?: () => vo
 
     onVisit?.();
     const t = f.node;
+    const tBound = boundDepth.get(t);
+    if (tBound !== undefined && tBound <= f.depth) {
+      out.push(t);
+      continue;
+    }
     switch (t.kind) {
       case "bvar":
         if (t.index === f.depth) {

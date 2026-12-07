@@ -352,5 +352,12 @@ describe("dtt security regressions", () => {
 
     const mismatchBomb = buildDependentLetBomb(26, (last) => letIn("bad", Bool, last, (b) => b));
     expect(() => env.infer(mismatchBomb)).toThrow(TypeCheckError);
+
+    // Unused or dead nested let chains reduce to WHNF / check / normalize in linear time without expanding dead bindings
+    const unusedLetChain = buildDependentLetBomb(35, () => True.intro);
+    expect(env.whnf(unusedLetChain)).toEqual(True.intro.term);
+    expect(env.normalize(unusedLetChain)).toEqual(True.intro.term);
+    expect(env.isDefEq(unusedLetChain, True.intro)).toBe(true);
+    expect(() => env.check(unusedLetChain, True)).not.toThrow();
   });
 });
