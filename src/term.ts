@@ -1,4 +1,86 @@
-import type { App, Const, FVar, Lam, Let, Local, Pi, Sort, Term } from "./types.js";
+/**
+ * Builders and operations for dependently typed terms in locally nameless form: bound variables
+ * are de Bruijn indices (`bvar`), free variables are named (`fvar`).
+ *
+ * Covers typed symbol and recursor handles that can be applied like functions, core constructors
+ * (`sort`, `app`, `lam`, `pi`, `letIn`, ...), multi-binder telescopes (`forall`, `fun`, `exists`,
+ * `ctor`), logical notation (`and`, `or`, `eq`, ...), binder opening and closing (`instantiate`,
+ * `abstract`), and structural inspection (`spine`, `equals`, `freeVars`, ...).
+ *
+ * Binder builders take callbacks: the body is built against a fresh placeholder `FVar` whose name
+ * starts with a control character and ends in a counter, then that variable is abstracted back to a `bvar`.
+ */
+import type { App, BVar, Const, FVar, Lam, Let, Local, Pi, Sort, Term } from "./types.js";
+
+/** Raised when a term is malformed, ill-typed, exceeds kernel limits, or a declaration is rejected. */
+export class TypeCheckError extends Error {
+  /** The declaration being checked when the error occurred, if any. */
+  declaration?: string;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "TypeCheckError";
+  }
+}
+
+/** Maximum universe level of any `Sort` term (`sort(MAX_UNIVERSE_LEVEL - 1)` has type `sort(MAX_UNIVERSE_LEVEL)`). */
+export const MAX_UNIVERSE_LEVEL = 1_000_000;
+
+const MAX_HANDLE_LEVEL_CACHE = 64;
+
+/** Private registry of authentic symbol handles (`ConstSym`, `FnSym`, `SmallRecSym`, `VarSym`). */
+const handleTerms = new WeakMap<object, Const>();
+
+/** Fast-path set of already validated and deep-frozen canonical `Term` nodes. */
+const canonicalTerms = new WeakSet<Term>();
+
+/** Minimum number of enclosing binders required to close all `bvar`s in a canonical `Term` (`0` iff closed). */
+const boundDepth = new WeakMap<Term, number>();
+
+function computeBoundDepth(term: Term): number {
+  switch (term.kind) {
+    case "sort":
+    case "fvar":
+    case "const":
+      return 0;
+    case "bvar":
+      return term.index + 1;
+    case "app":
+      return Math.max(boundDepth.get(term.fn) ?? 0, boundDepth.get(term.arg) ?? 0);
+    case "lam":
+    case "pi":
+      return Math.max(boundDepth.get(term.type) ?? 0, Math.max(0, (boundDepth.get(term.body) ?? 0) - 1));
+    case "let":
+      return Math.max(
+        boundDepth.get(term.type) ?? 0,
+        boundDepth.get(term.value) ?? 0,
+        Math.max(0, (boundDepth.get(term.body) ?? 0) - 1),
+      );
+  }
+}
+
+function markCanonical<T extends Term>(term: T): T {
+  boundDepth.set(term, computeBoundDepth(term));
+  Object.freeze(term);
+  canonicalTerms.add(term);
+  return term;
+}
+
+export function assertUniverseLevel(level: number): void {
+  if (typeof level !== "number" || !Number.isSafeInteger(level) || level < 0 || level > MAX_UNIVERSE_LEVEL) {
+    throw new TypeCheckError(`invalid universe level ${String(level)}`);
+  }
+}
+
+function assertNonNegInt(level: number, what: string): void {
+  if (what === "universe level") {
+    assertUniverseLevel(level);
+    return;
+  }
+  if (typeof level !== "number" || !Number.isSafeInteger(level) || level < 0) {
+    throw new TypeCheckError(`invalid ${what} ${String(level)}`);
+  }
+}
 
 // ── Typed symbol & recursor handles ─────────────────────────────────────────
 
@@ -96,50 +178,218 @@ export type DeclRef = string | { readonly name: string };
 /** Any plain-data `Term` or symbol handle (`ConstSym`, `FnSym<N>`, `SmallRecSym<N>`, `VarSym`). */
 export type TermInput = Term | AnySym;
 
-/** Type guard for callable symbol handles (`FnSym`, `SmallRecSym`, `VarSym`). */
+/** Type guard for genuine callable symbol handles (`FnSym`, `SmallRecSym`, `VarSym`). */
 export function isSym(value: unknown): value is SymRef {
-  return typeof value === "function" && (value as { kind?: unknown }).kind === "sym" && "term" in value;
+  return typeof value === "function" && handleTerms.has(value);
 }
 
-/** Extracts the pure JSON-serialisable AST `Term` from a `TermInput`. */
+/** True if `value` is a genuine symbol handle (`ConstSym` or callable `SymRef`). */
+export function isHandle(value: unknown): value is AnySym {
+  return (typeof value === "object" || typeof value === "function") && value !== null && handleTerms.has(value);
+}
+
+/**
+ * Validates, unwraps genuine symbol handles, strips extraneous properties, and deep-freezes
+ * a `TermInput` into a canonical `Term` AST. Already-canonical terms return in O(1) by identity.
+ */
 export function toTerm(input: TermInput): Term {
-  if (input.kind === "sym" || (input.kind === "const" && "term" in input)) {
-    return (input as SymRef | ConstSym).term;
+  if ((typeof input !== "object" && typeof input !== "function") || input === null) {
+    throw new TypeCheckError("expected a term object");
   }
-  return input;
+  const directHandle = handleTerms.get(input);
+  if (directHandle !== undefined) return directHandle;
+  if (typeof input === "function") {
+    throw new TypeCheckError("unapplied recursor or function is not a term; supply its universe level or arguments");
+  }
+  if (canonicalTerms.has(input as Term)) return input as Term;
+  return canonicalizeTree(input);
 }
 
-function assertNonNegInt(level: number, what: string): void {
-  if (!Number.isInteger(level) || level < 0) throw new Error(`invalid ${what} ${level}`);
+function canonicalizeTree(root: unknown): Term {
+  type Frame =
+    | { stage: 0; node: unknown }
+    | { stage: 1; kind: "app"; raw: App }
+    | { stage: 1; kind: "lam" | "pi"; name: string; raw: Lam | Pi }
+    | { stage: 1; kind: "let"; name: string; raw: Let };
+
+  const work: Frame[] = [{ stage: 0, node: root }];
+  const results: Term[] = [];
+  const active = new Set<object>();
+
+  while (work.length > 0) {
+    const frame = work.pop()!;
+    if (frame.stage === 1) {
+      active.delete(frame.raw);
+      if (frame.kind === "app") {
+        const arg = results.pop()!;
+        const fn = results.pop()!;
+        results.push(markCanonical({ kind: "app", fn, arg }));
+      } else if (frame.kind === "lam" || frame.kind === "pi") {
+        const body = results.pop()!;
+        const type = results.pop()!;
+        results.push(markCanonical({ kind: frame.kind, name: frame.name, type, body }));
+      } else {
+        const body = results.pop()!;
+        const value = results.pop()!;
+        const type = results.pop()!;
+        results.push(markCanonical({ kind: "let", name: frame.name, type, value, body }));
+      }
+      continue;
+    }
+
+    const raw = frame.node;
+    if ((typeof raw !== "object" && typeof raw !== "function") || raw === null) {
+      throw new TypeCheckError("expected a term object");
+    }
+    const branded = handleTerms.get(raw);
+    if (branded !== undefined) {
+      results.push(branded);
+      continue;
+    }
+    if (typeof raw === "function") {
+      throw new TypeCheckError("unapplied recursor or function is not a term");
+    }
+    if (canonicalTerms.has(raw as Term)) {
+      results.push(raw as Term);
+      continue;
+    }
+    if (active.has(raw)) {
+      throw new TypeCheckError("cyclic term object is not allowed");
+    }
+
+    const rec = raw as Record<string, unknown>;
+    switch (rec.kind) {
+      case "sort": {
+        const level = rec.level;
+        if (typeof level !== "number") throw new TypeCheckError(`invalid universe level ${String(level)}`);
+        assertUniverseLevel(level);
+        results.push(markCanonical({ kind: "sort", level: level === 0 ? 0 : level }));
+        break;
+      }
+      case "bvar": {
+        const index = rec.index;
+        if (typeof index !== "number" || !Number.isSafeInteger(index) || index < 0) {
+          throw new TypeCheckError(`invalid bound variable index ${String(index)}`);
+        }
+        results.push(markCanonical({ kind: "bvar", index: index === 0 ? 0 : index }));
+        break;
+      }
+      case "fvar": {
+        const name = rec.name;
+        if (typeof name !== "string" || name.length === 0) {
+          throw new TypeCheckError("free variable name must be a non-empty string");
+        }
+        results.push(markCanonical({ kind: "fvar", name }));
+        break;
+      }
+      case "const": {
+        const name = rec.name;
+        const levels = rec.levels;
+        if (typeof name !== "string" || name.length === 0) {
+          throw new TypeCheckError("constant name must be a non-empty string");
+        }
+        if (!Array.isArray(levels)) {
+          throw new TypeCheckError(`invalid universe levels on constant "${name}"`);
+        }
+        const cleanLevels: number[] = [];
+        for (const l of levels) {
+          if (typeof l !== "number") throw new TypeCheckError(`invalid universe level ${String(l)}`);
+          assertUniverseLevel(l);
+          cleanLevels.push(l === 0 ? 0 : l);
+        }
+        results.push(markCanonical({ kind: "const", name, levels: Object.freeze(cleanLevels) }));
+        break;
+      }
+      case "app": {
+        active.add(raw);
+        work.push({ stage: 1, kind: "app", raw: raw as App });
+        work.push({ stage: 0, node: rec.arg });
+        work.push({ stage: 0, node: rec.fn });
+        break;
+      }
+      case "lam":
+      case "pi": {
+        const name = rec.name;
+        if (typeof name !== "string") {
+          throw new TypeCheckError(`${rec.kind} binder name must be a string`);
+        }
+        active.add(raw);
+        work.push({ stage: 1, kind: rec.kind, name, raw: raw as Lam | Pi });
+        work.push({ stage: 0, node: rec.body });
+        work.push({ stage: 0, node: rec.type });
+        break;
+      }
+      case "let": {
+        const name = rec.name;
+        if (typeof name !== "string") {
+          throw new TypeCheckError("let binder name must be a string");
+        }
+        active.add(raw);
+        work.push({ stage: 1, kind: "let", name, raw: raw as Let });
+        work.push({ stage: 0, node: rec.body });
+        work.push({ stage: 0, node: rec.value });
+        work.push({ stage: 0, node: rec.type });
+        break;
+      }
+      default:
+        throw new TypeCheckError(`unknown term kind ${ typeof rec.kind === "string" ? `"${rec.kind}"` : typeof rec.kind }`);
+    }
+  }
+
+  return results[0]!;
 }
 
 /** Creates a 0-ary `ConstSym` handle (`{ kind: "const", name, levels, arity: 0, term }`). */
 export function constSym(name: string, ...levels: number[]): ConstSym {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("constant name must be a non-empty string");
+  }
   levels.forEach((l) => assertNonNegInt(l, "universe level"));
-  const term: Const = { kind: "const", name, levels };
-  return { kind: "const", name, levels, arity: 0, term };
+  const frozenLevels = Object.freeze(levels.map((l) => (l === 0 ? 0 : l)));
+  const term: Const = markCanonical({ kind: "const", name, levels: frozenLevels });
+  const handle = {} as ConstSym;
+  Object.defineProperties(handle, {
+    kind: { value: "const", enumerable: true, writable: false, configurable: false },
+    name: { value: name, enumerable: true, writable: false, configurable: false },
+    levels: { value: frozenLevels, enumerable: true, writable: false, configurable: false },
+    arity: { value: 0, enumerable: true, writable: false, configurable: false },
+    term: { value: term, enumerable: true, writable: false, configurable: false },
+  });
+  handleTerms.set(handle, term);
+  return handle;
 }
 
 /** Creates an arity-checked callable `FnSym<N>` handle (`N >= 1`). */
 export function fnSym<N extends number>(name: string, arity: N, ...levels: number[]): FnSym<N> {
-  if (!Number.isInteger(arity) || arity < 1) {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("symbol name must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(arity) || arity < 1) {
     throw new RangeError(`fnSym "${name}" requires integer arity >= 1, got ${arity}`);
   }
   levels.forEach((l) => assertNonNegInt(l, "universe level"));
-  const term: Const = { kind: "const", name, levels };
+  const frozenLevels = Object.freeze(levels.map((l) => (l === 0 ? 0 : l)));
+  const term: Const = markCanonical({ kind: "const", name, levels: frozenLevels });
   const fn = (...args: TermInput[]): Term => {
     if (args.length !== arity) {
       throw new TypeError(`"${name}" expects ${arity} argument${arity === 1 ? "" : "s"}, got ${args.length}`);
     }
     return app(term, ...args);
   };
-  Object.defineProperty(fn, "name", { value: name, configurable: true });
-  return Object.assign(fn, { kind: "sym" as const, arity, term }) as unknown as FnSym<N>;
+  Object.defineProperties(fn, {
+    name: { value: name, enumerable: false, writable: false, configurable: false },
+    kind: { value: "sym", enumerable: true, writable: false, configurable: false },
+    arity: { value: arity, enumerable: true, writable: false, configurable: false },
+    term: { value: term, enumerable: true, writable: false, configurable: false },
+  });
+  const handle = fn as unknown as FnSym<N>;
+  handleTerms.set(handle, term);
+  return handle;
 }
 
 /** Creates a typed symbol handle of compile-time `arity` (`0` -> `ConstSym`, `N >= 1` -> `FnSym<N>`). */
 export function sym<N extends number>(name: string, arity: N, ...levels: number[]): Sym<N> {
-  if (!Number.isInteger(arity) || arity < 0) {
+  if (!Number.isSafeInteger(arity) || arity < 0) {
     throw new RangeError(`sym "${name}" requires non-negative integer arity, got ${arity}`);
   }
   if (arity === 0) return constSym(name, ...levels) as Sym<N>;
@@ -148,27 +398,41 @@ export function sym<N extends number>(name: string, arity: N, ...levels: number[
 
 /** Creates a variadic callable `VarSym` handle. */
 export function varSym(name: string, ...levels: number[]): VarSym {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("symbol name must be a non-empty string");
+  }
   levels.forEach((l) => assertNonNegInt(l, "universe level"));
-  const term: Const = { kind: "const", name, levels };
+  const frozenLevels = Object.freeze(levels.map((l) => (l === 0 ? 0 : l)));
+  const term: Const = markCanonical({ kind: "const", name, levels: frozenLevels });
   const fn = (...args: TermInput[]): Term => app(term, ...args);
   Object.defineProperty(fn, "name", { value: name, configurable: true });
-  return Object.assign(fn, { kind: "sym" as const, term }) as VarSym;
+  const handle = Object.assign(fn, { kind: "sym" as const, term }) as VarSym;
+  handleTerms.set(handle, term);
+  return handle;
 }
 
 /** Creates a universe-indexed `LargeRecSym<N>` handle (`I.rec(level)(...args)`). */
 export function largeRecSym<N extends number>(name: string, arity: N): LargeRecSym<N> {
-  if (!Number.isInteger(arity) || arity < 1) {
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeError("recursor name must be a non-empty string");
+  }
+  if (!Number.isSafeInteger(arity) || arity < 1) {
     throw new RangeError(`largeRecSym "${name}" requires integer arity >= 1, got ${arity}`);
   }
   const cache = new Map<number, FnSym<N>>();
   const selectLevel = (level: number): FnSym<N> => {
-    if (typeof level !== "number" || !Number.isInteger(level) || level < 0) {
+    if (typeof level !== "number" || !Number.isSafeInteger(level) || level < 0 || level > MAX_UNIVERSE_LEVEL) {
       throw new TypeError(`"${name}" expects a non-negative integer universe level, got ${String(level)}`);
     }
-    let handle = cache.get(level);
+    const normLevel = level === 0 ? 0 : level;
+    let handle = cache.get(normLevel);
     if (!handle) {
-      handle = fnSym(name, arity, level);
-      cache.set(level, handle);
+      if (cache.size >= MAX_HANDLE_LEVEL_CACHE) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      handle = fnSym(name, arity, normLevel);
+      cache.set(normLevel, handle);
     }
     return handle;
   };
@@ -193,104 +457,242 @@ export function smallRecSym<N extends number>(name: string, arity: N): SmallRecS
 
 /** `Sort level`. Prefer `Prop`, `Type` and `typeN` for readability. */
 export function sort<L extends number>(level: L): Sort<L> {
-  assertNonNegInt(level, "universe level");
-  return { kind: "sort", level };
+  assertUniverseLevel(level);
+  const norm = (level === 0 ? 0 : level) as L;
+  return markCanonical({ kind: "sort", level: norm });
 }
 
 /** The universe of propositions, `Sort 0`. */
-export const Prop: Sort<0> = { kind: "sort", level: 0 };
+export const Prop: Sort<0> = markCanonical({ kind: "sort", level: 0 });
 /** The universe of ordinary types, `Sort 1`. */
-export const Type: Sort<1> = { kind: "sort", level: 1 };
+export const Type: Sort<1> = markCanonical({ kind: "sort", level: 1 });
 /** `Type n`, which is `Sort (n + 1)`. */
 export const typeN = (n: number): Sort<number> => {
-  assertNonNegInt(n, "universe level");
-  return { kind: "sort", level: n + 1 };
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0 || n >= MAX_UNIVERSE_LEVEL) {
+    throw new TypeCheckError(`invalid universe level ${String(n)}`);
+  }
+  return markCanonical({ kind: "sort", level: n + 1 });
 };
 
 /** A raw `Const` reference to a declaration. Recursors with large elimination take the motive's universe: `constant("Nat.rec", 0)`. */
 export function constant(name: string, ...levels: number[]): Const {
-  return { kind: "const", name, levels };
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeCheckError("constant name must be a non-empty string");
+  }
+  levels.forEach(assertUniverseLevel);
+  return markCanonical({
+    kind: "const",
+    name,
+    levels: Object.freeze(levels.map((l) => (l === 0 ? 0 : l))),
+  });
 }
 
 /** A free variable, typed by a `Context` entry of the same name. */
 export function fvar(name: string): FVar {
-  return { kind: "fvar", name };
+  if (typeof name !== "string" || name.length === 0) {
+    throw new TypeCheckError("free variable name must be a non-empty string");
+  }
+  return markCanonical({ kind: "fvar", name });
 }
 
 /** Left-nested application: `app(f, a, b)` is `(f a) b`. */
 export function app(fn: TermInput, ...args: TermInput[]): Term {
-  return args.reduce<Term>((acc, arg) => ({ kind: "app", fn: acc, arg: toTerm(arg) }), toTerm(fn));
+  return args.reduce<Term>(
+    (acc, arg) => markCanonical({ kind: "app", fn: acc, arg: toTerm(arg) }),
+    toTerm(fn),
+  );
 }
 
 let binderCounter = 0;
 
 /** Runs a body callback against a fresh free variable, then binds that variable as `bvar 0`. */
 function bind(name: string, body: (x: FVar) => TermInput): Term {
-  // The leading control character keeps placeholder names disjoint from user-written free variables.
   const placeholder = `\u0001${name}#${binderCounter++}`;
   return abstract(toTerm(body(fvar(placeholder))), placeholder);
 }
 
 /** `fun (name : type) => body(x)`. The callback receives the bound variable as an `FVar`. */
 export function lam(name: string, type: TermInput, body: (x: FVar) => TermInput): Lam {
-  return { kind: "lam", name, type: toTerm(type), body: bind(name, body) };
+  if (typeof name !== "string") throw new TypeCheckError("lam binder name must be a string");
+  return markCanonical({ kind: "lam", name, type: toTerm(type), body: bind(name, body) });
 }
 
 /** `∀ name : type, body(x)`, the single-binder dependent function type. */
 export function pi(name: string, type: TermInput, body: (x: FVar) => TermInput): Pi {
-  return { kind: "pi", name, type: toTerm(type), body: bind(name, body) };
+  if (typeof name !== "string") throw new TypeCheckError("pi binder name must be a string");
+  return markCanonical({ kind: "pi", name, type: toTerm(type), body: bind(name, body) });
+}
+
+function shiftLooseBVars(term: Term, delta: number, cutoff = 0, onVisit?: () => void): Term {
+  if (delta === 0 || isClosedFrom(term, cutoff)) return term;
+  type Frame =
+    | { stage: 0; node: Term; depth: number }
+    | { stage: 1; orig: App | Lam | Pi | Let };
+
+  const work: Frame[] = [{ stage: 0, node: term, depth: cutoff }];
+  const out: Term[] = [];
+  while (work.length > 0) {
+    const f = work.pop()!;
+    if (f.stage === 1) {
+      const orig = f.orig;
+      if (orig.kind === "app") {
+        const arg = out.pop()!;
+        const fn = out.pop()!;
+        out.push(fn === orig.fn && arg === orig.arg ? orig : markCanonical({ kind: "app", fn, arg }));
+      } else if (orig.kind === "lam" || orig.kind === "pi") {
+        const body = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && body === orig.body
+            ? orig
+            : markCanonical({ kind: orig.kind, name: orig.name, type, body }),
+        );
+      } else {
+        const body = out.pop()!;
+        const value = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && value === orig.value && body === orig.body
+            ? orig
+            : markCanonical({ kind: "let", name: orig.name, type, value, body }),
+        );
+      }
+      continue;
+    }
+    onVisit?.();
+    const t = f.node;
+    switch (t.kind) {
+      case "bvar":
+        out.push(t.index >= f.depth ? markCanonical({ kind: "bvar", index: t.index + delta }) : t);
+        break;
+      case "sort":
+      case "fvar":
+      case "const":
+        out.push(t);
+        break;
+      case "app":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.arg, depth: f.depth });
+        work.push({ stage: 0, node: t.fn, depth: f.depth });
+        break;
+      case "lam":
+      case "pi":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
+      case "let":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.value, depth: f.depth });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
+    }
+  }
+  return out[0]!;
 }
 
 /** The non-dependent function type, right-nested: `arrow(a, b, c)` is `a → b → c`. */
 export function arrow(first: TermInput, ...rest: TermInput[]): Term {
   const all = [first, ...rest].map(toTerm);
-  return all.reduceRight((acc, type) => ({ kind: "pi", name: "_", type, body: acc }));
+  return all.reduceRight((acc, type) =>
+    markCanonical({ kind: "pi", name: "_", type, body: shiftLooseBVars(acc, 1, 0) }),
+  );
 }
 
 /** `let name : type := value; body(x)`. */
 export function letIn(name: string, type: TermInput, value: TermInput, body: (x: FVar) => TermInput): Let {
-  return { kind: "let", name, type: toTerm(type), value: toTerm(value), body: bind(name, body) };
+  if (typeof name !== "string") throw new TypeCheckError("let binder name must be a string");
+  return markCanonical({ kind: "let", name, type: toTerm(type), value: toTerm(value), body: bind(name, body) });
 }
 
 /** The numeral `n` as `Nat.succ (… Nat.zero)`. */
 export function nat(n: number): Term {
-  if (!Number.isInteger(n) || n < 0) throw new Error(`${n} is not a natural number`);
-  let term: Term = constant("Nat.zero");
-  for (let i = 0; i < n; i++) term = app(constant("Nat.succ"), term);
+  if (typeof n !== "number" || !Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`${n} is not a natural number`);
+  }
+  const zero = constant("Nat.zero");
+  const succ = constant("Nat.succ");
+  let term: Term = zero;
+  for (let i = 0; i < n; i++) term = app(succ, term);
   return term;
 }
 
 // ── Multi-binder dependent telescopes (`forall`, `fun`) ─────────────────────
 
+/**
+ * A telescope binder type or body that may depend on earlier bound variables: either a fixed
+ * `TermInput`, or a callback that receives those variables as `FVar`s (outermost first).
+ * The digit in `DepTerm0` … `DepTerm8` is the callback's parameter count; `DepTermN` takes any number.
+ * `resolveDepTerm` treats callable symbol handles as fixed terms, not as callbacks.
+ *
+ * `DepTerm0` is a fixed term or a zero-argument thunk.
+ */
 export type DepTerm0 = TermInput | (() => TermInput);
+/** A fixed `TermInput`, or a callback over the 1 preceding bound variable. See `DepTerm0`. */
 export type DepTerm1 = TermInput | ((x1: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 2 preceding bound variables. See `DepTerm0`. */
 export type DepTerm2 = TermInput | ((x1: FVar, x2: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 3 preceding bound variables. See `DepTerm0`. */
 export type DepTerm3 = TermInput | ((x1: FVar, x2: FVar, x3: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 4 preceding bound variables. See `DepTerm0`. */
 export type DepTerm4 = TermInput | ((x1: FVar, x2: FVar, x3: FVar, x4: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 5 preceding bound variables. See `DepTerm0`. */
 export type DepTerm5 = TermInput | ((x1: FVar, x2: FVar, x3: FVar, x4: FVar, x5: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 6 preceding bound variables. See `DepTerm0`. */
 export type DepTerm6 = TermInput | ((x1: FVar, x2: FVar, x3: FVar, x4: FVar, x5: FVar, x6: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 7 preceding bound variables. See `DepTerm0`. */
 export type DepTerm7 = TermInput | ((x1: FVar, x2: FVar, x3: FVar, x4: FVar, x5: FVar, x6: FVar, x7: FVar) => TermInput);
+/** A fixed `TermInput`, or a callback over the 8 preceding bound variables. See `DepTerm0`. */
 export type DepTerm8 = TermInput | ((x1: FVar, x2: FVar, x3: FVar, x4: FVar, x5: FVar, x6: FVar, x7: FVar, x8: FVar) => TermInput);
+/** Arity-erased form: a fixed `TermInput`, or a callback receiving all preceding bound variables as a rest parameter. */
 export type DepTermN = TermInput | ((...vars: FVar[]) => TermInput);
 
+/**
+ * First binder of a telescope as `[name, type]`; its type callback takes no variables.
+ * The name is a display hint: `openBinders` pairs it with a unique placeholder, so repeated names do not clash.
+ */
 export type Binder0 = readonly [name: string, type: DepTerm0];
+/** Second telescope binder `[name, type]`; a type callback receives the 1 earlier bound variable. */
 export type Binder1 = readonly [name: string, type: DepTerm1];
+/** Third telescope binder `[name, type]`; a type callback receives the 2 earlier bound variables. */
 export type Binder2 = readonly [name: string, type: DepTerm2];
+/** Fourth telescope binder `[name, type]`; a type callback receives the 3 earlier bound variables. */
 export type Binder3 = readonly [name: string, type: DepTerm3];
+/** Fifth telescope binder `[name, type]`; a type callback receives the 4 earlier bound variables. */
 export type Binder4 = readonly [name: string, type: DepTerm4];
+/** Sixth telescope binder `[name, type]`; a type callback receives the 5 earlier bound variables. */
 export type Binder5 = readonly [name: string, type: DepTerm5];
+/** Seventh telescope binder `[name, type]`; a type callback receives the 6 earlier bound variables. */
 export type Binder6 = readonly [name: string, type: DepTerm6];
+/** Eighth telescope binder `[name, type]`; a type callback receives the 7 earlier bound variables. */
 export type Binder7 = readonly [name: string, type: DepTerm7];
+/**
+ * Arity-erased `[name, type]` binder whose type callback receives all earlier bound variables as a
+ * rest parameter. This is the shape `openBinders` consumes and the element type past the eighth binder.
+ */
 export type BinderEntry = readonly [name: string, type: DepTermN];
 
+/**
+ * Telescope of exactly 1 binder. `Binders1` … `Binders8` type each position so its domain callback
+ * receives the variables bound before it; they select the matching `forall`, `fun`, `exists` and `ctor` overloads.
+ */
 export type Binders1 = readonly [Binder0];
+/** Telescope of exactly 2 binders. See `Binders1`. */
 export type Binders2 = readonly [Binder0, Binder1];
+/** Telescope of exactly 3 binders. See `Binders1`. */
 export type Binders3 = readonly [Binder0, Binder1, Binder2];
+/** Telescope of exactly 4 binders. See `Binders1`. */
 export type Binders4 = readonly [Binder0, Binder1, Binder2, Binder3];
+/** Telescope of exactly 5 binders. See `Binders1`. */
 export type Binders5 = readonly [Binder0, Binder1, Binder2, Binder3, Binder4];
+/** Telescope of exactly 6 binders. See `Binders1`. */
 export type Binders6 = readonly [Binder0, Binder1, Binder2, Binder3, Binder4, Binder5];
+/** Telescope of exactly 7 binders. See `Binders1`. */
 export type Binders7 = readonly [Binder0, Binder1, Binder2, Binder3, Binder4, Binder5, Binder6];
+/** Telescope of exactly 8 binders. See `Binders1`. */
 export type Binders8 = readonly [Binder0, Binder1, Binder2, Binder3, Binder4, Binder5, Binder6, Binder7];
+/** Telescope of 9 or more binders: the first eight keep per-position callback typing, the rest are `BinderEntry`. */
 export type BindersMany = readonly [Binder0, Binder1, Binder2, Binder3, Binder4, Binder5, Binder6, Binder7, BinderEntry, ...BinderEntry[]];
 
 /** Opened telescope entry pairing a user-facing binder hint with its unique placeholder `FVar`. */
@@ -314,6 +716,7 @@ export function openBinders(binders: readonly BinderEntry[], outerVars: readonly
   const opened: OpenedBinder[] = [];
   const vars: FVar[] = [...outerVars];
   for (const [hint, typeSpec] of binders) {
+    if (typeof hint !== "string") throw new TypeCheckError("binder hint must be a string");
     const type = resolveDepTerm(typeSpec, vars);
     const placeholder = `\u0001${hint}#${binderCounter++}`;
     const v = fvar(placeholder);
@@ -326,8 +729,8 @@ export function openBinders(binders: readonly BinderEntry[], outerVars: readonly
 /** Closes `body` under `opened` binders from innermost to outermost as `pi` or `lam`. */
 export function closeBinders(kind: "pi" | "lam", binders: readonly OpenedBinder[], body: Term): Term {
   return binders.reduceRight<Term>(
-    (acc, b) => ({ kind, name: b.hint, type: b.type, body: abstract(acc, b.placeholder) }),
-    body,
+    (acc, b) => markCanonical({ kind, name: b.hint, type: b.type, body: abstract(acc, b.placeholder) }),
+    toTerm(body),
   );
 }
 
@@ -393,7 +796,7 @@ export function ctor(fields: Binders6, result?: DepTerm6): CtorSpec<6>;
 export function ctor(fields: Binders7, result?: DepTerm7): CtorSpec<7>;
 export function ctor(fields: Binders8, result?: DepTerm8): CtorSpec<8>;
 export function ctor(fields: readonly BinderEntry[], result?: DepTermN): CtorSpec<number> {
-  return { kind: "ctor_spec", arity: fields.length, fields, result };
+  return Object.freeze({ kind: "ctor_spec", arity: fields.length, fields: Object.freeze([...fields]), result });
 }
 
 // ── Logical & equality notation builders ────────────────────────────────────
@@ -432,7 +835,12 @@ export function exists(
   const opened = openBinders(nameOrBinders);
   const bodyTerm = resolveDepTerm(domainOrBody as DepTermN, opened.map((b) => b.fvar));
   return opened.reduceRight<Term>(
-    (acc, b) => app(EXISTS_CONST, b.type, { kind: "lam", name: b.hint, type: b.type, body: abstract(acc, b.placeholder) }),
+    (acc, b) =>
+      app(
+        EXISTS_CONST,
+        b.type,
+        markCanonical({ kind: "lam", name: b.hint, type: b.type, body: abstract(acc, b.placeholder) }),
+      ),
     bodyTerm,
   );
 }
@@ -472,90 +880,205 @@ export function neq(alpha: TermInput, a: TermInput, b: TermInput): Term {
 // ── Binding operations ──────────────────────────────────────────────────────
 
 /**
- * Opens a binder: replaces `bvar 0` of `body` with `value`.
- * `value` must have no loose bound variables, which holds for anything the kernel passes.
+ * Opens a binder: replaces `bvar 0` of `body` with `value`, shifting any loose
+ * bound variables inside `value` when descending under inner binders.
  */
 export function instantiate(body: TermInput, value: TermInput): Term {
-  const valTerm = toTerm(value);
-  const go = (t: Term, depth: number): Term => {
-    switch (t.kind) {
-      case "bvar":
-        if (t.index === depth) return valTerm;
-        return t.index > depth ? { kind: "bvar", index: t.index - 1 } : t;
-      case "sort":
-      case "fvar":
-      case "const":
-        return t;
-      case "app": {
-        const fn = go(t.fn, depth);
-        const arg = go(t.arg, depth);
-        return fn === t.fn && arg === t.arg ? t : { kind: "app", fn, arg };
-      }
-      case "lam":
-      case "pi": {
-        const type = go(t.type, depth);
-        const inner = go(t.body, depth + 1);
-        return type === t.type && inner === t.body ? t : { kind: t.kind, name: t.name, type, body: inner };
-      }
-      case "let": {
-        const type = go(t.type, depth);
-        const val = go(t.value, depth);
-        const inner = go(t.body, depth + 1);
-        return type === t.type && val === t.value && inner === t.body
-          ? t
-          : { kind: "let", name: t.name, type, value: val, body: inner };
-      }
-    }
-  };
-  return go(toTerm(body), 0);
+  return instantiateMetered(toTerm(body), toTerm(value));
 }
 
-/** Closes a binder: replaces the free variable `name` with `bvar 0`, ready to sit under a binder. */
+/** Metered `instantiate` that invokes `onVisit` for every visited AST node. */
+export function instantiateMetered(root: Term, valTerm: Term, onVisit?: () => void): Term {
+  const valClosed = isClosedFrom(valTerm, 0);
+
+  type Frame =
+    | { stage: 0; node: Term; depth: number }
+    | { stage: 1; orig: App | Lam | Pi | Let };
+
+  const work: Frame[] = [{ stage: 0, node: root, depth: 0 }];
+  const out: Term[] = [];
+
+  while (work.length > 0) {
+    const f = work.pop()!;
+    if (f.stage === 1) {
+      const orig = f.orig;
+      if (orig.kind === "app") {
+        const arg = out.pop()!;
+        const fn = out.pop()!;
+        out.push(fn === orig.fn && arg === orig.arg ? orig : markCanonical({ kind: "app", fn, arg }));
+      } else if (orig.kind === "lam" || orig.kind === "pi") {
+        const inner = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && inner === orig.body
+            ? orig
+            : markCanonical({ kind: orig.kind, name: orig.name, type, body: inner }),
+        );
+      } else {
+        const inner = out.pop()!;
+        const val = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && val === orig.value && inner === orig.body
+            ? orig
+            : markCanonical({ kind: "let", name: orig.name, type, value: val, body: inner }),
+        );
+      }
+      continue;
+    }
+
+    onVisit?.();
+    const t = f.node;
+    switch (t.kind) {
+      case "bvar":
+        if (t.index === f.depth) {
+          out.push(valClosed || f.depth === 0 ? valTerm : shiftLooseBVars(valTerm, f.depth, 0, onVisit));
+        } else if (t.index > f.depth) {
+          out.push(markCanonical({ kind: "bvar", index: t.index - 1 }));
+        } else {
+          out.push(t);
+        }
+        break;
+      case "sort":
+      case "fvar":
+      case "const":
+        out.push(t);
+        break;
+      case "app":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.arg, depth: f.depth });
+        work.push({ stage: 0, node: t.fn, depth: f.depth });
+        break;
+      case "lam":
+      case "pi":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
+      case "let":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.value, depth: f.depth });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
+    }
+  }
+
+  return out[0]!;
+}
+
+/**
+ * Closes a binder: replaces the free variable `name` with `bvar 0` (shifting
+ * any pre-existing loose bound variables outward so they are not captured).
+ */
 export function abstract(term: TermInput, name: string): Term {
-  const go = (t: Term, depth: number): Term => {
+  if (typeof name !== "string") throw new TypeCheckError("abstract variable name must be a string");
+  return abstractMetered(toTerm(term), name);
+}
+
+/** Metered `abstract` that invokes `onVisit` for every visited AST node. */
+export function abstractMetered(root: Term, name: string, onVisit?: () => void): Term {
+  type Frame =
+    | { stage: 0; node: Term; depth: number }
+    | { stage: 1; orig: App | Lam | Pi | Let };
+
+  const work: Frame[] = [{ stage: 0, node: root, depth: 0 }];
+  const out: Term[] = [];
+
+  while (work.length > 0) {
+    const f = work.pop()!;
+    if (f.stage === 1) {
+      const orig = f.orig;
+      if (orig.kind === "app") {
+        const arg = out.pop()!;
+        const fn = out.pop()!;
+        out.push(fn === orig.fn && arg === orig.arg ? orig : markCanonical({ kind: "app", fn, arg }));
+      } else if (orig.kind === "lam" || orig.kind === "pi") {
+        const inner = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && inner === orig.body
+            ? orig
+            : markCanonical({ kind: orig.kind, name: orig.name, type, body: inner }),
+        );
+      } else {
+        const inner = out.pop()!;
+        const val = out.pop()!;
+        const type = out.pop()!;
+        out.push(
+          type === orig.type && val === orig.value && inner === orig.body
+            ? orig
+            : markCanonical({ kind: "let", name: orig.name, type, value: val, body: inner }),
+        );
+      }
+      continue;
+    }
+
+    onVisit?.();
+    const t = f.node;
     switch (t.kind) {
       case "fvar":
-        return t.name === name ? { kind: "bvar", index: depth } : t;
-      case "sort":
+        out.push(t.name === name ? markCanonical({ kind: "bvar", index: f.depth }) : t);
+        break;
       case "bvar":
+        out.push(t.index >= f.depth ? markCanonical({ kind: "bvar", index: t.index + 1 }) : t);
+        break;
+      case "sort":
       case "const":
-        return t;
-      case "app": {
-        const fn = go(t.fn, depth);
-        const arg = go(t.arg, depth);
-        return fn === t.fn && arg === t.arg ? t : { kind: "app", fn, arg };
-      }
+        out.push(t);
+        break;
+      case "app":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.arg, depth: f.depth });
+        work.push({ stage: 0, node: t.fn, depth: f.depth });
+        break;
       case "lam":
-      case "pi": {
-        const type = go(t.type, depth);
-        const inner = go(t.body, depth + 1);
-        return type === t.type && inner === t.body ? t : { kind: t.kind, name: t.name, type, body: inner };
-      }
-      case "let": {
-        const type = go(t.type, depth);
-        const val = go(t.value, depth);
-        const inner = go(t.body, depth + 1);
-        return type === t.type && val === t.value && inner === t.body
-          ? t
-          : { kind: "let", name: t.name, type, value: val, body: inner };
-      }
+      case "pi":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
+      case "let":
+        work.push({ stage: 1, orig: t });
+        work.push({ stage: 0, node: t.body, depth: f.depth + 1 });
+        work.push({ stage: 0, node: t.value, depth: f.depth });
+        work.push({ stage: 0, node: t.type, depth: f.depth });
+        break;
     }
-  };
-  return go(toTerm(term), 0);
+  }
+
+  return out[0]!;
+}
+
+function validateDistinctLocals(locals: readonly Local[]): void {
+  const seen = new Set<string>();
+  for (const local of locals) {
+    if (!local || typeof local !== "object" || typeof local.name !== "string" || local.name.length === 0) {
+      throw new TypeCheckError("local entry must have a non-empty string name");
+    }
+    if (seen.has(local.name)) {
+      throw new TypeCheckError(`duplicate local variable "${local.name}"`);
+    }
+    seen.add(local.name);
+  }
 }
 
 /** `∀ locals, body`: binds each local in turn, innermost last. Later local types may mention earlier locals. */
 export function piOver(locals: readonly Local[], body: TermInput): Term {
+  validateDistinctLocals(locals);
   return locals.reduceRight<Term>(
-    (acc, local) => ({ kind: "pi", name: local.name, type: toTerm(local.type), body: abstract(acc, local.name) }),
+    (acc, local) =>
+      markCanonical({ kind: "pi", name: local.name, type: toTerm(local.type), body: abstract(acc, local.name) }),
     toTerm(body),
   );
 }
 
 /** `fun locals => body`, the lambda counterpart of `piOver`. */
 export function lamOver(locals: readonly Local[], body: TermInput): Term {
+  validateDistinctLocals(locals);
   return locals.reduceRight<Term>(
-    (acc, local) => ({ kind: "lam", name: local.name, type: toTerm(local.type), body: abstract(acc, local.name) }),
+    (acc, local) =>
+      markCanonical({ kind: "lam", name: local.name, type: toTerm(local.type), body: abstract(acc, local.name) }),
     toTerm(body),
   );
 }
@@ -573,38 +1096,52 @@ export function spine(term: TermInput): [head: Term, args: Term[]] {
   return [head, args.reverse()];
 }
 
-function equalsTerm(a: Term, b: Term): boolean {
-  if (a === b) return true;
-  if (a.kind !== b.kind) return false;
-  switch (a.kind) {
-    case "sort":
-      return a.level === (b as Sort).level;
-    case "bvar":
-      return a.index === (b as typeof a).index;
-    case "fvar":
-      return a.name === (b as FVar).name;
-    case "const": {
-      const other = b as Const;
-      return (
-        a.name === other.name &&
-        a.levels.length === other.levels.length &&
-        a.levels.every((level, i) => level === other.levels[i])
-      );
-    }
-    case "app": {
-      const other = b as App;
-      return equalsTerm(a.fn, other.fn) && equalsTerm(a.arg, other.arg);
-    }
-    case "lam":
-    case "pi": {
-      const other = b as Lam | Pi;
-      return equalsTerm(a.type, other.type) && equalsTerm(a.body, other.body);
-    }
-    case "let": {
-      const other = b as Let;
-      return equalsTerm(a.type, other.type) && equalsTerm(a.value, other.value) && equalsTerm(a.body, other.body);
+function equalsTerm(left: Term, right: Term): boolean {
+  const stack: Array<[Term, Term]> = [[left, right]];
+  while (stack.length > 0) {
+    const [a, b] = stack.pop()!;
+    if (a === b) continue;
+    if (a.kind !== b.kind) return false;
+    switch (a.kind) {
+      case "sort":
+        if (a.level !== (b as Sort).level) return false;
+        break;
+      case "bvar":
+        if (a.index !== (b as BVar).index) return false;
+        break;
+      case "fvar":
+        if (a.name !== (b as FVar).name) return false;
+        break;
+      case "const": {
+        const other = b as Const;
+        if (
+          a.name !== other.name ||
+          a.levels.length !== other.levels.length ||
+          !a.levels.every((level, i) => level === other.levels[i])
+        ) {
+          return false;
+        }
+        break;
+      }
+      case "app": {
+        const other = b as App;
+        stack.push([a.arg, other.arg], [a.fn, other.fn]);
+        break;
+      }
+      case "lam":
+      case "pi": {
+        const other = b as Lam | Pi;
+        stack.push([a.body, other.body], [a.type, other.type]);
+        break;
+      }
+      case "let": {
+        const other = b as Let;
+        stack.push([a.body, other.body], [a.value, other.value], [a.type, other.type]);
+        break;
+      }
     }
   }
+  return true;
 }
 
 /** Structural equality that ignores binder names, so it is equality up to renaming of bound variables. */
@@ -612,22 +1149,36 @@ export function equals(a: TermInput, b: TermInput): boolean {
   return equalsTerm(toTerm(a), toTerm(b));
 }
 
-function hasLooseBVarTerm(term: Term, index: number): boolean {
-  switch (term.kind) {
-    case "bvar":
-      return term.index === index;
-    case "sort":
-    case "fvar":
-    case "const":
-      return false;
-    case "app":
-      return hasLooseBVarTerm(term.fn, index) || hasLooseBVarTerm(term.arg, index);
-    case "lam":
-    case "pi":
-      return hasLooseBVarTerm(term.type, index) || hasLooseBVarTerm(term.body, index + 1);
-    case "let":
-      return hasLooseBVarTerm(term.type, index) || hasLooseBVarTerm(term.value, index) || hasLooseBVarTerm(term.body, index + 1);
+function hasLooseBVarTerm(root: Term, targetIndex: number): boolean {
+  const rootBound = boundDepth.get(root);
+  if (rootBound !== undefined && rootBound <= targetIndex) return false;
+  const stack: Array<[Term, number]> = [[root, targetIndex]];
+  while (stack.length > 0) {
+    const [term, index] = stack.pop()!;
+    const d = boundDepth.get(term);
+    if (d !== undefined && d <= index) continue;
+    switch (term.kind) {
+      case "bvar":
+        if (term.index === index) return true;
+        break;
+      case "sort":
+      case "fvar":
+      case "const":
+        break;
+      case "app":
+        stack.push([term.arg, index], [term.fn, index]);
+        break;
+      case "lam":
+      case "pi":
+        stack.push([term.body, index + 1], [term.type, index]);
+        break;
+      case "let":
+        stack.push([term.body, index + 1], [term.value, index]);
+        stack.push([term.type, index]);
+        break;
+    }
   }
+  return false;
 }
 
 /** True if `bvar index`, counted from outside `term`, occurs in it. `hasLooseBVar(body, 0)` asks whether a binder is used. */
@@ -635,49 +1186,73 @@ export function hasLooseBVar(term: TermInput, index = 0): boolean {
   return hasLooseBVarTerm(toTerm(term), index);
 }
 
-/** True if no bound variable points outside the term. */
-export function isClosed(term: TermInput): boolean {
-  const go = (t: Term, depth: number): boolean => {
+function isClosedFrom(root: Term, startDepth: number): boolean {
+  const rootBound = boundDepth.get(root);
+  if (rootBound !== undefined) return rootBound <= startDepth;
+  const stack: Array<[Term, number]> = [[root, startDepth]];
+  while (stack.length > 0) {
+    const [t, depth] = stack.pop()!;
+    const d = boundDepth.get(t);
+    if (d !== undefined) {
+      if (d > depth) return false;
+      continue;
+    }
     switch (t.kind) {
       case "bvar":
-        return t.index < depth;
+        if (t.index >= depth) return false;
+        break;
       case "sort":
       case "fvar":
       case "const":
-        return true;
+        break;
       case "app":
-        return go(t.fn, depth) && go(t.arg, depth);
+        stack.push([t.arg, depth], [t.fn, depth]);
+        break;
       case "lam":
       case "pi":
-        return go(t.type, depth) && go(t.body, depth + 1);
+        stack.push([t.body, depth + 1], [t.type, depth]);
+        break;
       case "let":
-        return go(t.type, depth) && go(t.value, depth) && go(t.body, depth + 1);
+        stack.push([t.body, depth + 1], [t.value, depth], [t.type, depth]);
+        break;
     }
-  };
-  return go(toTerm(term), 0);
+  }
+  return true;
 }
 
-function collect(term: Term, kind: "fvar" | "const", out: Set<string>): Set<string> {
-  switch (term.kind) {
-    case "fvar":
-    case "const":
-      if (term.kind === kind) out.add(term.name);
-      return out;
-    case "sort":
-    case "bvar":
-      return out;
-    case "app":
-      collect(term.fn, kind, out);
-      return collect(term.arg, kind, out);
-    case "lam":
-    case "pi":
-      collect(term.type, kind, out);
-      return collect(term.body, kind, out);
-    case "let":
-      collect(term.type, kind, out);
-      collect(term.value, kind, out);
-      return collect(term.body, kind, out);
+/** True if no bound variable points outside the term. */
+export function isClosed(term: TermInput): boolean {
+  return isClosedFrom(toTerm(term), 0);
+}
+
+function collect(root: Term, kind: "fvar" | "const", out: Set<string>): Set<string> {
+  const stack: Term[] = [root];
+  const visited = new Set<Term>();
+  while (stack.length > 0) {
+    const term = stack.pop()!;
+    if (visited.has(term)) continue;
+    visited.add(term);
+    switch (term.kind) {
+      case "fvar":
+      case "const":
+        if (term.kind === kind) out.add(term.name);
+        break;
+      case "sort":
+      case "bvar":
+        break;
+      case "app":
+        stack.push(term.arg, term.fn);
+        break;
+      case "lam":
+      case "pi":
+        stack.push(term.body, term.type);
+        break;
+      case "let":
+        stack.push(term.body, term.value, term.type);
+        break;
+    }
   }
+  return out;
 }
 
 /** The names of the free variables in a term, in first-occurrence order. */

@@ -1,3 +1,20 @@
+/**
+ * Package entry point. The public API is exactly the set of names
+ * re-exported below; there is no default export. Sources, in order:
+ * - `./types.js`: term and declaration shapes (`Term`, `Pi`, `Lam`, `Sort`,
+ *   `InductiveDecl`, ...), re-exported as types only.
+ * - `./term.js`: symbol, binder and dependent-term types, plus the term
+ *   builders (`pi`, `lam`, `app`, `forall`, `eq`, ...) and term utilities
+ *   (`abstract`, `instantiate`, `freeVars`, `hasLooseBVar`, ...).
+ * - `./print.js`: `print` and `PrintOptions`.
+ * - `./kernel.js`: `Kernel`, `TypeCheckError`, `KernelHost`, `RecursorParts`.
+ * - `./inductive.js`: `declareInductive`, `buildRecursor`, `InductiveInfo`.
+ * - `./env.js`: `Environment` and its inductive-builder input types.
+ * - `./prelude.js`: prelude definitions (`Nat`, `Eq`, `And`, `rfl`, ...),
+ *   their `*Bundle` types, and `prelude` / `registerPrelude`.
+ * - `./prove.js`: `prove` and `ProveOptions`.
+ */
+
 export type {
   App,
   AxiomDecl,
@@ -68,6 +85,7 @@ export type {
 } from "./term.js";
 
 export {
+  MAX_UNIVERSE_LEVEL,
   Prop,
   Type,
   abstract,
@@ -91,6 +109,7 @@ export {
   iff,
   instantiate,
   isClosed,
+  isHandle,
   isSym,
   lam,
   lamOver,
@@ -115,7 +134,7 @@ export { print } from "./print.js";
 export type { PrintOptions } from "./print.js";
 
 export { Kernel, TypeCheckError } from "./kernel.js";
-export type { KernelHost, RecursorParts } from "./kernel.js";
+export type { KernelHost, KernelOptions, RecursorParts } from "./kernel.js";
 
 export { buildRecursor, declareInductive } from "./inductive.js";
 export type { InductiveInfo } from "./inductive.js";

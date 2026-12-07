@@ -94,6 +94,7 @@ type NamedSym = AnySym | LargeRecRef;
 type TermInput = Term | AnySym;
 
 toTerm(input: TermInput): Term
+isHandle(value: unknown): value is NamedSym
 constSym(name: string, ...levels: number[]): ConstSym
 fnSym<N extends number>(name: string, arity: N, ...levels: number[]): FnSym<N>
 varSym(name: string, ...levels: number[]): VarSym
@@ -108,7 +109,8 @@ smallRecSym<N extends number>(name: string, arity: N): SmallRecSym<N>
 ## Term & Telescope Builders (`term.ts`)
 
 ```ts
-// Universes & atoms
+// Universes & atoms (levels bounded by MAX_UNIVERSE_LEVEL = 1_000_000)
+const MAX_UNIVERSE_LEVEL: 1_000_000
 Prop: Sort<0>       Type: Sort<1>       typeN(n: number): Sort<number>       sort<L extends number>(level: L): Sort<L>
 constant(name: string, ...levels: number[]): Const
 fvar(name: string): FVar
@@ -160,9 +162,14 @@ fun([["α", Type], ["x", (α) => α]], (_α, x) => x);
 ## Environment (`env.ts`)
 
 ```ts
+interface KernelOptions {
+  readonly maxSteps?: number;  // reduction/defEq step cap per kernel query (default 200_000)
+  readonly maxDepth?: number;  // structural recursion depth cap per kernel query (default 2048)
+}
+
 class Environment {
-  constructor()                                                       // empty base (zero declarations)
-  static withPrelude(): Environment                                   // independent clone of the checked prelude
+  constructor(options?: KernelOptions)                                // empty base (zero declarations)
+  static withPrelude(options?: KernelOptions): Environment            // independent clone of the checked prelude
   clone(): Environment
 
   // Lookup (accepts declaration name string or any symbol/recursor handle)

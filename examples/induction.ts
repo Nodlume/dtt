@@ -20,8 +20,13 @@ import {
   print,
 } from "../src/index.js";
 
+/** Prelude-seeded environment that holds every declaration in this file, so later proofs can cite earlier ones. */
 export const env = Environment.withPrelude();
 
+/**
+ * `∀ n : Nat, n = n`, proved directly by `Eq.refl`. This one passes a complete `forall` type and `lam`
+ * proof term to `env.theorem`. The other theorems with arguments pass a binder list plus type and proof callbacks.
+ */
 export const nat_refl = env.theorem(
   "nat_refl",
   forall([["n", Nat]], (n) => Eq(Nat, n, n)),
@@ -29,6 +34,11 @@ export const nat_refl = env.theorem(
 );
 
 // 0 + n = n requires induction (`Nat.rec(0)`) because `Nat.add` recurses on its second argument.
+/**
+ * `0 + n = n` by induction on `n`. The base case `0 + 0 = 0` is closed by `Eq.refl`. The step lifts
+ * the hypothesis `0 + k = k` through `Nat.succ` with `congrArg`, giving `succ (0 + k) = succ k`,
+ * which the checker must accept as the motive at `succ k`.
+ */
 export const zero_add = env.theorem(
   "zero_add",
   [["n", Nat]],
@@ -48,6 +58,11 @@ export const zero_add = env.theorem(
     ),
 );
 
+/**
+ * `succ n + m = succ (n + m)` by induction on `m`, with `n` held fixed. The base case is
+ * `Eq.refl(Nat, succ n)`, and the step applies `congrArg` with `Nat.succ` to the hypothesis.
+ * `add_comm` uses it as a lemma.
+ */
 export const succ_add = env.theorem(
   "succ_add",
   [
@@ -70,6 +85,11 @@ export const succ_add = env.theorem(
     ),
 );
 
+/**
+ * `n + m = m + n` by induction on `m`. Calling the earlier theorems applies them as lemmas. The base case
+ * is the symmetric form of `zero_add(n)`. The step uses `Eq.trans` to chain `succ (n + k) = succ (k + n)`
+ * (from the hypothesis via `congrArg`) with the reversed `succ_add(k, n)`.
+ */
 export const add_comm = env.theorem(
   "add_comm",
   [
@@ -101,6 +121,10 @@ export const add_comm = env.theorem(
 );
 
 // Large elimination (`Nat.rec(1)`) computes a proposition from data, proving constructor distinctness.
+/**
+ * Maps `0` to `True` and every successor to `False`. The motive returns `Prop` itself rather than
+ * a proof, which is why it uses `Nat.rec(1)` instead of the `Nat.rec(0)` appearing in the induction proofs.
+ */
 export const is_zero = env.def(
   "is_zero",
   [["n", Nat]],
@@ -120,6 +144,10 @@ export const is_zero = env.def(
     ),
 );
 
+/**
+ * `0 ≠ succ n`. Given `h : 0 = succ n`, `Eq.subst` with motive `is_zero` transports `True.intro`
+ * (a proof of `is_zero 0`) to a proof of `is_zero (succ n)`, which reduces to `False`.
+ */
 export const zero_ne_succ = env.theorem(
   "zero_ne_succ",
   [["n", Nat]],
@@ -131,6 +159,10 @@ export const zero_ne_succ = env.theorem(
 );
 
 // User-defined indexed inductive predicate `Le (n : Nat) : Nat -> Prop` and induction over derivations.
+/**
+ * `Le n m` (n ≤ m). The lower bound `n` is a parameter fixed across both constructors. The upper bound
+ * is an index that `step` changes: `refl : Le n n` and `step : (m : Nat) → Le n m → Le n (succ m)`.
+ */
 export const Le = env.inductive({
   name: "Le",
   universe: Prop,
@@ -148,12 +180,18 @@ export const Le = env.inductive({
   }),
 });
 
+/** `2 ≤ 4` as an explicit derivation: `Le.refl(2)` followed by two `Le.step` applications (2 → 3 → 4). */
 export const le_two_four = env.theorem(
   "le_two_four",
   Le(nat(2), nat(4)),
   Le.step(nat(2), nat(3), Le.step(nat(2), nat(2), Le.refl(nat(2)))),
 );
 
+/**
+ * Transitivity: `a ≤ b → b ≤ c → a ≤ c`, by induction on the derivation `h₂ : Le b c`, not on a number.
+ * `Le.rec` takes the parameter `b`, a motive `Le a k` over the index `k` that ignores the proof, the `refl`
+ * case `h₁`, a `step` case that extends the hypothesis by one `Le.step`, and finally the index `c` and `h₂`.
+ */
 export const le_trans = env.theorem(
   "le_trans",
   [
@@ -188,6 +226,10 @@ export const le_trans = env.theorem(
     ),
 );
 
+/**
+ * `term : type` strings for `Nat.rec(0)` and the generated `Le.rec`. Each type is computed by
+ * `env.typeOf` when the module loads, so the recursor signatures can be read off directly.
+ */
 export const checks = [
   `${print(Nat.rec(0))} : ${print(env.typeOf(Nat.rec(0)))}`,
   `${print(Le.rec)} : ${print(env.typeOf(Le.rec))}`,

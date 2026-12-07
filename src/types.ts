@@ -1,3 +1,10 @@
+/**
+ * Core data types for the dependent type theory: terms (with de Bruijn-indexed
+ * bound variables and named free variables), local contexts, and the
+ * declarations an environment holds, including inductive types and their
+ * constructors and recursors.
+ */
+
 // ── Terms ───────────────────────────────────────────────────────────────────
 
 /** A universe. `Sort 0` is `Prop`, `Sort 1` is `Type`, `Sort (n + 1)` is `Type n`. */
@@ -60,6 +67,10 @@ export interface Let {
   readonly body: Term;
 }
 
+/**
+ * Any expression, discriminated by `kind`. Types are terms too (`Sort`, `Pi`),
+ * so this one union represents both values and their types.
+ */
 export type Term = Sort | BVar | FVar | Const | App | Lam | Pi | Let;
 
 // ── Contexts ────────────────────────────────────────────────────────────────
@@ -75,6 +86,7 @@ export type Context = readonly Local[];
 
 // ── Declarations ────────────────────────────────────────────────────────────
 
+/** A constant assumed at a type, with no value, so there is nothing to unfold. */
 export interface AxiomDecl {
   readonly kind: "axiom";
   readonly name: string;
@@ -97,6 +109,11 @@ export interface TheoremDecl {
   readonly value: Term;
 }
 
+/**
+ * An inductive type family `I`. Its constructors and recursor are separate
+ * `CtorDecl` and `RecDecl` entries that name it in their `inductive` field;
+ * `ctors` lists the constructors by name.
+ */
 export interface InductiveDecl {
   readonly kind: "inductive";
   readonly name: string;
@@ -110,6 +127,11 @@ export interface InductiveDecl {
   readonly ctors: readonly string[];
 }
 
+/**
+ * A constructor of the inductive named by `inductive`. The leading `numParams`
+ * binders of `type` are the inductive's parameters; the next `numFields` are
+ * the constructor's own arguments.
+ */
 export interface CtorDecl {
   readonly kind: "ctor";
   readonly name: string;
@@ -134,7 +156,8 @@ export interface RecDecl {
   readonly numMinors: number;
 }
 
-export type Declaration = AxiomDecl | DefDecl | TheoremDecl | InductiveDecl | CtorDecl | RecDecl;
+/** Anything stored under a name in the environment, discriminated by `kind`. */
+export type Declaration =AxiomDecl | DefDecl | TheoremDecl | InductiveDecl | CtorDecl | RecDecl;
 
 /** What `addInductive` needs: closed types that already quantify over the parameters. */
 export interface InductiveSpec {

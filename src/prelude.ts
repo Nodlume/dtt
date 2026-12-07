@@ -1,3 +1,19 @@
+/**
+ * Standard prelude: typed handles for the core logic, quantifier, equality,
+ * natural-number, boolean, and pair declarations, plus `registerPrelude`, which
+ * defines and kernel-checks those declarations in an `Environment`.
+ *
+ * Each handle is built from a name and an arity alone, so the handles exist at
+ * module load and can be used to write terms (including the proofs inside
+ * `registerPrelude`) before any environment is set up. Terms built from them
+ * refer to declarations by name, which `registerPrelude` installs.
+ *
+ * Arity type parameters count every argument, including those Lean 4 would make
+ * implicit. `LargeRecSym` recursors take a universe level before their arguments
+ * (this file passes `0` for `Prop` motives and `1` for `Type` motives, as in
+ * `Nat.rec(1)(…)`); `SmallRecSym` recursors are applied directly and back the
+ * `Prop`-only eliminators of `Or` and `Exists`.
+ */
 import type { Environment } from "./env.js";
 import {
   Prop,
@@ -20,16 +36,30 @@ import type { ConstSym, FnSym, LargeRecSym, SmallRecSym } from "./term.js";
 
 // ── Typed Prelude Handles ───────────────────────────────────────────────────
 
+/**
+ * Handle shape for `True`: the proposition as a constant, its single
+ * constructor `intro`, and a large recursor (motive, `intro` case, major premise).
+ */
 export interface TrueBundle extends ConstSym {
   readonly intro: ConstSym;
   readonly rec: LargeRecSym<3>;
 }
 
+/**
+ * Handle shape for `False`: the proposition as a constant, `elim (C : Prop) (h : False) : C`,
+ * and a large recursor (motive, major premise). `False` has no constructors, so
+ * there is no constructor handle.
+ */
 export interface FalseBundle extends ConstSym {
   readonly elim: FnSym<2>;
   readonly rec: LargeRecSym<2>;
 }
 
+/**
+ * Handle shape for `And a b`. `intro` takes `(a, b, ha, hb)`; `left` and `right`
+ * take `(a, b, h)`; the large `rec` takes `(a, b, motive, minor, h)`, where the
+ * minor premise receives both component proofs.
+ */
 export interface AndBundle extends FnSym<2> {
   readonly intro: FnSym<4>;
   readonly left: FnSym<3>;
@@ -37,6 +67,11 @@ export interface AndBundle extends FnSym<2> {
   readonly rec: LargeRecSym<5>;
 }
 
+/**
+ * Handle shape for `Or a b`. `inl` and `inr` take `(a, b, h)`; `elim` takes
+ * `(a, b, c, h, left, right)`; `rec` is a small recursor applied directly as
+ * `(a, b, motive, left, right, h)`, because `Or` eliminates only into `Prop`.
+ */
 export interface OrBundle extends FnSym<2> {
   readonly inl: FnSym<3>;
   readonly inr: FnSym<3>;
@@ -44,6 +79,11 @@ export interface OrBundle extends FnSym<2> {
   readonly rec: SmallRecSym<6>;
 }
 
+/**
+ * Handle shape for `Iff a b`. `intro` takes `(a, b, mp, mpr)`; `mp` and `mpr`
+ * take `(a, b, h)` and return the forward and backward implications; the large
+ * `rec` takes `(a, b, motive, minor, h)`.
+ */
 export interface IffBundle extends FnSym<2> {
   readonly intro: FnSym<4>;
   readonly mp: FnSym<3>;
@@ -51,12 +91,23 @@ export interface IffBundle extends FnSym<2> {
   readonly rec: LargeRecSym<5>;
 }
 
+/**
+ * Handle shape for `Exists α p`. `intro` takes `(α, p, w, h)` with `h : p w`;
+ * `elim` takes `(α, p, b, h₁, h₂)`; `rec` is a small recursor applied directly
+ * as `(α, p, motive, minor, h)`, because `Exists` is declared without large elimination.
+ */
 export interface ExistsBundle extends FnSym<2> {
   readonly intro: FnSym<4>;
   readonly elim: FnSym<5>;
   readonly rec: SmallRecSym<5>;
 }
 
+/**
+ * Handle shape for `Eq α a b`. `refl` takes `(α, a)`; `subst` takes
+ * `(α, motive, a, b, h₁, h₂)`; `symm` takes `(α, a, b, h)`; `trans` takes
+ * `(α, a, b, c, h₁, h₂)`. The large `rec` takes `(α, a, motive, refl case, b, h)`,
+ * with the index `b` and the equality proof last.
+ */
 export interface EqBundle extends FnSym<3> {
   readonly refl: FnSym<2>;
   readonly subst: FnSym<6>;
@@ -65,6 +116,12 @@ export interface EqBundle extends FnSym<3> {
   readonly rec: LargeRecSym<6>;
 }
 
+/**
+ * Handle shape for `Nat`: constructors `zero` and `succ`, the definitions `add`,
+ * `mul` (both recursing on the second argument), and `pred` (`pred zero = zero`),
+ * and a large recursor `(motive, zero case, succ case, n)` whose succ case
+ * receives the predecessor and the recursive result.
+ */
 export interface NatBundle extends ConstSym {
   readonly zero: ConstSym;
   readonly succ: FnSym<1>;
@@ -74,6 +131,11 @@ export interface NatBundle extends ConstSym {
   readonly rec: LargeRecSym<4>;
 }
 
+/**
+ * Handle shape for `Bool`: constructors `false` and `true` (declared in that
+ * order), the definition `not`, and a large recursor
+ * `(motive, false case, true case, b)`.
+ */
 export interface BoolBundle extends ConstSym {
   readonly false: ConstSym;
   readonly true: ConstSym;
@@ -81,6 +143,10 @@ export interface BoolBundle extends ConstSym {
   readonly rec: LargeRecSym<4>;
 }
 
+/**
+ * Handle shape for `Prod α β`. `mk` takes `(α, β, fst, snd)`; the projections
+ * `fst` and `snd` take `(α, β, p)`; the large `rec` takes `(α, β, motive, minor, p)`.
+ */
 export interface ProdBundle extends FnSym<2> {
   readonly mk: FnSym<4>;
   readonly fst: FnSym<3>;
@@ -88,6 +154,11 @@ export interface ProdBundle extends FnSym<2> {
   readonly rec: LargeRecSym<5>;
 }
 
+/**
+ * Handle shape for `Sigma α β` with `β : α → Type`. Arities match `ProdBundle`,
+ * but the second component's type depends on the first: `snd` returns
+ * `β (fst α β p)`.
+ */
 export interface SigmaBundle extends FnSym<2> {
   readonly mk: FnSym<4>;
   readonly fst: FnSym<3>;

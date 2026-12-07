@@ -1,6 +1,6 @@
 {
   "name": "@quokkaquery/dtt",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Strongly typed Lean-style Dependent Type Theory in TypeScript — plain-data terms, arity-checked symbol and recursor handles, a type-checking kernel with inductive types, Lean-style printer, and bounded proof synthesis",
   "keywords": [
     "dependent-type-theory",

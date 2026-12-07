@@ -1,7 +1,17 @@
+/**
+ * The `Environment`: a store of kernel-checked declarations and the API for adding to it and
+ * checking terms against it.
+ *
+ * Declarations come in two layers. The typed builders (`axiom`, `def`, `theorem`, `inductive`)
+ * take binder lists and callbacks and return arity-checked symbol handles. The `add*` methods take
+ * closed terms directly. Both go through the same kernel checks, and a declaration that fails is
+ * rolled back. Most of the type-level code below exists so `inductive` can infer the arity of the
+ * type, each constructor and the recursor from its options.
+ */
 import { buildRecursor, declareInductive } from "./inductive.js";
 import type { InductiveInfo } from "./inductive.js";
 import { Kernel, TypeCheckError } from "./kernel.js";
-import type { KernelHost, RecursorParts } from "./kernel.js";
+import type { KernelHost, KernelOptions, RecursorParts } from "./kernel.js";
 import { registerPrelude } from "./prelude.js";
 import { print } from "./print.js";
 import { prove } from "./prove.js";
@@ -9,10 +19,14 @@ import type { ProveOptions } from "./prove.js";
 import {
   Type,
   app,
+  assertUniverseLevel,
   closeBinders,
   constSym,
   constant,
   fnSym,
+  freeVars,
+  isClosed,
+  isHandle,
   largeRecSym,
   openBinders,
   resolveDepTerm,
@@ -52,7 +66,9 @@ import type {
   TermInput,
   TupleOf,
 } from "./term.js";
-import type { Context, Declaration, FVar, InductiveSpec, RecDecl, Sort, Term } from "./types.js";
+import type { Context, Declaration, FVar, InductiveSpec, Local, RecDecl, Sort, Term } from "./types.js";
+
+const MAX_RECURSOR_SPECIALIZATIONS = 32;
 
 /** Raw AST inductive specification accepting `TermInput` values (`addInductive`). */
 export interface InductiveSpecInput {
@@ -63,6 +79,8 @@ export interface InductiveSpecInput {
 }
 
 // ── Type-level helpers for `env.inductive` ──────────────────────────────────
+// Arithmetic on literal number types via tuple lengths. Each helper widens to `number` when an
+// input is the wide `number`, so non-literal options still type-check with a looser result.
 
 type BuildTuple<N extends number, Acc extends unknown[] = []> = number extends N
   ? unknown[]
@@ -76,6 +94,7 @@ type Add<A extends number, B extends number> = number extends A
     ? number
     : [...BuildTuple<A>, ...BuildTuple<B>]["length"] & number;
 
+/** Recursor arity: P params, the motive, M minor premises, K indices, then the major premise. */
 type RecArity<P extends number, M extends number, K extends number> = number extends P
   ? number
   : number extends M
@@ -86,6 +105,7 @@ type RecArity<P extends number, M extends number, K extends number> = number ext
 
 type UnionToIntersection<U> = (U extends unknown ? (k: U) => void : never) extends (k: infer I) => void ? I : never;
 type LastOf<U> = UnionToIntersection<U extends unknown ? () => U : never> extends () => infer R ? R : never;
+/** Counts union members one at a time; gives up and returns `number` past 16 to bound recursion depth. */
 type KeyCountBounded<U, Acc extends unknown[] = []> = [U] extends [never]
   ? Acc["length"]
   : [LastOf<U>] extends [never]
@@ -100,17 +120,32 @@ type KeyCount<Obj> = [keyof Obj] extends [never]
     ? number
     : KeyCountBounded<keyof Obj>;
 
-/** Index binder lists typed with preceding parameter + index `FVar`s in scope. */
+/**
+ * Index binder lists typed with preceding parameter + index `FVar`s in scope.
+ * `IndicesP_N` is the `indices` list for an inductive with P parameters and N indices; only the
+ * combinations that `env.inductive` has an overload for are defined. This one: 0 parameters, 1 index.
+ */
 export type Indices0_1 = Binders1;
+/** `indices` for 0 parameters and 2 indices; the second index binder can depend on the first. */
 export type Indices0_2 = Binders2;
+/** `indices` for 1 parameter and 1 index; the index binder sees the parameter. */
 export type Indices1_1 = readonly [Binder1];
+/** `indices` for 1 parameter and 2 indices; the second index sees the parameter and the first index. */
 export type Indices1_2 = readonly [Binder1, Binder2];
+/** `indices` for 2 parameters and 1 index; the index binder sees both parameters. */
 export type Indices2_1 = readonly [Binder2];
+/** `indices` for 2 parameters and 2 indices; the second index sees both parameters and the first index. */
 export type Indices2_2 = readonly [Binder2, Binder3];
+/** `indices` for 3 parameters and 1 index; the index binder sees all three parameters. */
 export type Indices3_1 = readonly [Binder3];
+/** `indices` for 4 parameters and 1 index; the index binder sees all four parameters. */
 export type Indices4_1 = readonly [Binder4];
 
-/** Specification for a single constructor in `env.inductive` (plain `{ fields?, result? }` or `ctor(fields, result?)`). */
+/**
+ * Specification for a single constructor in `env.inductive` (plain `{ fields?, result? }` or `ctor(fields, result?)`).
+ * `result` receives the field `FVar`s; when it is omitted the constructor targets the type applied to
+ * its parameters only, with no index arguments.
+ */
 export type CtorBuilderSpec =
   | CtorSpec<number>
   | {
@@ -126,6 +161,12 @@ type CtorFieldCount<C> = C extends CtorSpec<infer N>
       : 0
     : 0;
 
+/**
+ * Type-level guess at whether `.rec` eliminates into any universe, used to type the recursor handle.
+ * An explicit `largeElim` wins. Otherwise a non-`Prop` universe gives `true`; in `Prop`, zero constructors
+ * give `true`, one gives `boolean` (it depends on the fields, which are not inspected here), and more give
+ * `false`. The runtime value comes from `declareInductive`.
+ */
 type InferLargeElim<U extends Sort, Large extends boolean | undefined, NumMinors extends number> = Large extends boolean
   ? Large
   : 0 extends U["level"]
@@ -142,6 +183,7 @@ type ReservedBundleKeys =
   | keyof FnSym<number>
   | keyof ConstSym
   | keyof Function
+  | "__proto__"
   | "ctors"
   | "rec";
 
@@ -175,11 +217,24 @@ export interface InductiveBuilderOptions<
   Large extends boolean | undefined = undefined,
   Ctors extends Record<string, CtorBuilderSpec> = Record<never, CtorBuilderSpec>,
 > {
+  /** Type name; constructors are declared as `name.<ctor>` and the recursor as `name.rec`. */
   readonly name: string;
+  /** Parameter binders, fixed across all constructors and passed to `ctors` as `FVar`s. */
   readonly params?: ParamsSpec;
+  /** Index binders, opened with the parameters in scope; constructors choose index values via `result`. */
   readonly indices?: IndicesSpec;
+  /** Universe the type lives in; defaults to `Type`. */
   readonly universe?: U;
+  /**
+   * Expected elimination strength. It is checked against what the kernel derives: a mismatch throws
+   * `TypeCheckError` and the declaration is rolled back. Setting it also fixes the type of `.rec`.
+   */
   readonly largeElim?: Large;
+  /**
+   * Builds the constructor specs, given the type constructor (`self`, taking parameters then indices)
+   * and the parameter `FVar`s. Keys are constructor names; a key already prefixed with `name.` is used
+   * as is. Omitting `ctors` declares a type with no constructors.
+   */
   readonly ctors?: (
     self: Sym<Add<NumParams, NumIndices>>,
     ...params: TupleOf<FVar, NumParams>
@@ -200,7 +255,11 @@ type InductiveResult<
   InferLargeElim<U, Large, KeyCount<Ctors>>
 >;
 
+// Constructor short names that would shadow a `Function` member or a symbol-handle field. Such
+// constructors are left off the bundle itself and are reachable only through `.ctors`.
 const RESERVED_BUNDLE_KEYS = new Set<string>([
+  "__proto__",
+  "constructor",
   "length",
   "name",
   "arguments",
@@ -210,6 +269,7 @@ const RESERVED_BUNDLE_KEYS = new Set<string>([
   "bind",
   "call",
   "toString",
+  "valueOf",
   "kind",
   "levels",
   "arity",
@@ -218,10 +278,52 @@ const RESERVED_BUNDLE_KEYS = new Set<string>([
   "rec",
 ]);
 
+const RESERVED_DECL_NAMES = new Set<string>(["Prop", "Type", "Sort", "fun", "forall", "exists", "let", "_"]);
+
+function assertDeclName(name: string): void {
+  if (
+    typeof name !== "string" ||
+    name.length === 0 ||
+    RESERVED_DECL_NAMES.has(name) ||
+    /[\s\u0000-\u001f\u007f-\u009f]/.test(name)
+  ) {
+    throw new TypeCheckError(`invalid declaration name ${JSON.stringify(name)}`);
+  }
+}
+
+function assertClosedDeclarationTerm(term: Term): void {
+  if (!isClosed(term)) {
+    throw new TypeCheckError("declaration contains a loose bound variable");
+  }
+  const fvs = freeVars(term);
+  if (fvs.size > 0) {
+    const first = fvs.values().next().value!;
+    throw new TypeCheckError(`unknown free variable "${first}"`);
+  }
+}
+
+function cloneInductiveInfo(info: InductiveInfo): InductiveInfo {
+  return Object.freeze({
+    name: info.name,
+    numParams: info.numParams,
+    numIndices: info.numIndices,
+    level: info.level,
+    type: info.type,
+    ctors: info.ctors,
+    largeElim: info.largeElim,
+    recursors: new Map(info.recursors),
+  });
+}
+
+// The prelude is checked once per module load; `withPrelude` hands out independent clones of it.
 let preludeCache: Environment | undefined;
 
 function resolveDeclName(ref: DeclRef): string {
-  return typeof ref === "string" ? ref : ref.name;
+  if (typeof ref === "string") return ref;
+  if ((typeof ref === "object" || typeof ref === "function") && ref !== null && typeof ref.name === "string") {
+    return ref.name;
+  }
+  throw new TypeError("expected a declaration name or symbol handle");
 }
 
 /**
@@ -230,42 +332,61 @@ function resolveDeclName(ref: DeclRef): string {
  * Nothing enters the environment without passing the kernel, so every `theorem` in it has a
  * proof term that was verified, and every `def` is well-typed.
  */
-export class Environment implements KernelHost {
-  private decls = new Map<string, Declaration>();
-  private inductives = new Map<string, InductiveInfo>();
-  private readonly kernel = new Kernel(this);
+export class Environment {
+  #decls = new Map<string, Declaration>();
+  #inductives = new Map<string, InductiveInfo>();
+  readonly #options: KernelOptions;
+  readonly #kernel: Kernel;
+
+  constructor(options: KernelOptions = {}) {
+    this.#options = options;
+    const host: KernelHost = {
+      get: (name: string) => this.#decls.get(name),
+      recursor: (decl: RecDecl, level: number) => this.#getRecursor(decl, level),
+    };
+    this.#kernel = new Kernel(host, options);
+  }
 
   /** A new environment holding the standard logic and data declarations: `And`, `Eq`, `Nat`, and so on. */
-  static withPrelude(): Environment {
+  static withPrelude(options?: KernelOptions): Environment {
     if (!preludeCache) {
       const env = new Environment();
       registerPrelude(env);
       preludeCache = env;
     }
-    return preludeCache.clone();
+    return preludeCache.#cloneWithOptions(options ?? preludeCache.#options);
   }
 
-  /** An independent copy: declarations added to one are not seen by the other. */
+  /** An independent copy: declarations and recursor caches added to one are not seen by the other. */
   clone(): Environment {
-    const copy = new Environment();
-    copy.decls = new Map(this.decls);
-    copy.inductives = new Map(this.inductives);
+    return this.#cloneWithOptions(this.#options);
+  }
+
+  #cloneWithOptions(options: KernelOptions): Environment {
+    const copy = new Environment(options);
+    copy.#decls = new Map(this.#decls);
+    copy.#inductives = new Map();
+    for (const [name, info] of this.#inductives) {
+      copy.#inductives.set(name, cloneInductiveInfo(info));
+    }
     return copy;
   }
 
   // ── Lookup ──
 
+  /** The declaration for a name or handle, or `undefined` if nothing by that name is declared. */
   get(ref: DeclRef): Declaration | undefined {
-    return this.decls.get(resolveDeclName(ref));
+    return this.#decls.get(resolveDeclName(ref));
   }
 
+  /** Whether a declaration exists under the given name or handle's name. */
   has(ref: DeclRef): boolean {
-    return this.decls.has(resolveDeclName(ref));
+    return this.#decls.has(resolveDeclName(ref));
   }
 
   /** Declared names, in the order they were added. */
   names(): string[] {
-    return [...this.decls.keys()];
+    return [...this.#decls.keys()];
   }
 
   /** The type of a declared constant or handle. A recursor with large elimination needs the motive's universe level. */
@@ -273,27 +394,31 @@ export class Environment implements KernelHost {
     const name = resolveDeclName(ref);
     let resolvedLevels: readonly number[] = levels;
     if (levels.length === 0 && typeof ref !== "string") {
-      if ("levels" in ref && Array.isArray((ref as { levels?: unknown }).levels)) {
+      if (isHandle(ref)) {
+        resolvedLevels = ref.term.levels;
+      } else if ("levels" in ref && Array.isArray((ref as { levels?: unknown }).levels)) {
         resolvedLevels = (ref as { levels: readonly number[] }).levels;
-      } else if (
-        "term" in ref &&
-        typeof (ref as { term?: unknown }).term === "object" &&
-        (ref as { term?: unknown }).term !== null
-      ) {
-        resolvedLevels = (ref as { term: { levels: readonly number[] } }).term.levels;
       }
     }
-    return this.kernel.infer({ kind: "const", name, levels: resolvedLevels });
+    return this.#kernel.infer(constant(name, ...resolvedLevels));
   }
 
-  /** Part of `KernelHost`; not meant to be called directly. */
-  recursor(decl: RecDecl, level: number): RecursorParts {
-    const info = this.inductives.get(decl.inductive);
-    if (!info) throw new Error(`no inductive type behind ${decl.name}`);
-    let parts = info.recursors.get(level);
+  #getRecursor(decl: RecDecl, level: number): RecursorParts {
+    assertUniverseLevel(level);
+    const info = this.#inductives.get(decl.inductive);
+    if (!info) throw new TypeCheckError(`no inductive type behind ${decl.name}`);
+    if (!info.largeElim && level !== 0) {
+      throw new TypeCheckError(`"${decl.name}" only eliminates into Prop and takes no universe level`);
+    }
+    const normLevel = level === 0 ? 0 : level;
+    let parts = info.recursors.get(normLevel);
     if (!parts) {
-      parts = buildRecursor(info, level);
-      info.recursors.set(level, parts);
+      parts = buildRecursor(info, normLevel);
+      if (info.recursors.size >= MAX_RECURSOR_SPECIALIZATIONS) {
+        const oldest = info.recursors.keys().next().value;
+        if (oldest !== undefined) info.recursors.delete(oldest);
+      }
+      info.recursors.set(normLevel, parts);
     }
     return parts;
   }
@@ -526,9 +651,10 @@ export class Environment implements KernelHost {
     readonly ctors?: (...args: any[]) => Record<string, CtorBuilderSpec>;
   }): any {
     const { name } = options;
+    assertDeclName(name);
     const paramSpecs: readonly BinderEntry[] = options.params ?? [];
     const indexSpecs: readonly BinderEntry[] = options.indices ?? [];
-    const universe: Sort = options.universe ?? Type;
+    const universe: Term = toTerm(options.universe ?? Type);
 
     const paramsOpened = openBinders(paramSpecs);
     const paramVars = paramsOpened.map((b) => b.fvar);
@@ -548,6 +674,7 @@ export class Environment implements KernelHost {
     }> = [];
     for (const [shortName, ctorSpec] of Object.entries(rawCtors)) {
       const fullName = shortName.startsWith(`${name}.`) ? shortName : `${name}.${shortName}`;
+      assertDeclName(fullName);
       const fieldSpecs: readonly BinderEntry[] = ctorSpec.fields ?? [];
       const fieldsOpened = openBinders(fieldSpecs);
       const fieldVars = fieldsOpened.map((b) => b.fvar);
@@ -560,7 +687,7 @@ export class Environment implements KernelHost {
     }
 
     let info!: InductiveInfo;
-    this.guarded(name, () => {
+    this.#guarded(name, () => {
       info = declareInductive(
         {
           name,
@@ -568,20 +695,25 @@ export class Environment implements KernelHost {
           type: indType,
           ctors: builtCtors.map((c) => ({ name: c.fullName, type: c.type })),
         },
-        this.kernel,
-        (decl) => this.define(decl),
+        this.#kernel,
+        (decl) => this.#define(decl),
       );
       if (options.largeElim !== undefined && info.largeElim !== options.largeElim) {
         throw new TypeCheckError(
           `inductive ${name}: largeElim is ${info.largeElim}, but options specified ${options.largeElim}`,
         );
       }
-      this.inductives.set(name, info);
+      this.#inductives.set(name, info);
     });
 
-    const ctorHandles: Record<string, ConstSym | FnSym<number>> = {};
+    const ctorHandles: Record<string, ConstSym | FnSym<number>> = Object.create(null);
     for (const c of builtCtors) {
-      ctorHandles[c.shortName] = sym(c.fullName, numParams + c.fieldCount);
+      Object.defineProperty(ctorHandles, c.shortName, {
+        value: sym(c.fullName, numParams + c.fieldCount),
+        enumerable: true,
+        configurable: false,
+        writable: false,
+      });
     }
 
     const recArity = numParams + 1 + builtCtors.length + numIndices + 1;
@@ -597,60 +729,80 @@ export class Environment implements KernelHost {
         Object.defineProperty(bundle, shortName, {
           value: handle,
           enumerable: true,
-          configurable: true,
+          configurable: false,
+          writable: false,
         });
       }
     }
 
-    return bundle;
+    return Object.freeze(bundle);
   }
 
   // ── Low-level AST declaration methods ──
 
   /** Assumes `name : type` without proof. */
   addAxiom(name: string, type: TermInput): this {
-    const typeTerm = toTerm(type);
-    return this.guarded(name, () => {
-      this.kernel.inferSort(typeTerm);
-      this.define({ kind: "axiom", name, type: typeTerm });
+    return this.#guarded(name, () => {
+      assertDeclName(name);
+      const typeTerm = toTerm(type);
+      assertClosedDeclarationTerm(typeTerm);
+      this.#kernel.inferSort(typeTerm);
+      this.#define(Object.freeze({ kind: "axiom", name, type: typeTerm }));
     });
   }
 
   /** Adds `def name : type := value` after checking the value against the type. */
   addDefinition(name: string, type: TermInput, value: TermInput): this {
-    const typeTerm = toTerm(type);
-    const valueTerm = toTerm(value);
-    return this.guarded(name, () => {
-      this.kernel.inferSort(typeTerm);
-      this.kernel.check(valueTerm, typeTerm);
-      this.define({ kind: "def", name, type: typeTerm, value: valueTerm });
+    return this.#guarded(name, () => {
+      assertDeclName(name);
+      const typeTerm = toTerm(type);
+      const valueTerm = toTerm(value);
+      assertClosedDeclarationTerm(typeTerm);
+      assertClosedDeclarationTerm(valueTerm);
+      this.#kernel.inferSort(typeTerm);
+      this.#kernel.check(valueTerm, typeTerm);
+      this.#define(Object.freeze({ kind: "def", name, type: typeTerm, value: valueTerm }));
     });
   }
 
   /** Adds `theorem name : type := value`. The type must be a proposition and the value a proof of it. */
   addTheorem(name: string, type: TermInput, value: TermInput): this {
-    const typeTerm = toTerm(type);
-    const valueTerm = toTerm(value);
-    return this.guarded(name, () => {
-      if (this.kernel.inferSort(typeTerm) !== 0) {
+    return this.#guarded(name, () => {
+      assertDeclName(name);
+      const typeTerm = toTerm(type);
+      const valueTerm = toTerm(value);
+      assertClosedDeclarationTerm(typeTerm);
+      assertClosedDeclarationTerm(valueTerm);
+      if (this.#kernel.inferSort(typeTerm) !== 0) {
         throw new TypeCheckError(`the statement ${print(typeTerm)} is not a proposition; use a def for data`);
       }
-      this.kernel.check(valueTerm, typeTerm);
-      this.define({ kind: "theorem", name, type: typeTerm, value: valueTerm });
+      this.#kernel.check(valueTerm, typeTerm);
+      this.#define(Object.freeze({ kind: "theorem", name, type: typeTerm, value: valueTerm }));
     });
   }
 
   /** Adds an inductive type from a closed `InductiveSpec` and generates its recursor `name.rec`. */
   addInductive(specInput: InductiveSpec | InductiveSpecInput): this {
-    const spec: InductiveSpec = {
-      name: specInput.name,
-      numParams: specInput.numParams,
-      type: toTerm(specInput.type),
-      ctors: specInput.ctors.map((c) => ({ name: c.name, type: toTerm(c.type) })),
-    };
-    return this.guarded(spec.name, () => {
-      const info = declareInductive(spec, this.kernel, (decl) => this.define(decl));
-      this.inductives.set(spec.name, info);
+    if (!specInput || typeof specInput !== "object") {
+      throw new TypeCheckError("inductive specification must be an object");
+    }
+    return this.#guarded(specInput.name, () => {
+      assertDeclName(specInput.name);
+      if (!Array.isArray(specInput.ctors)) {
+        throw new TypeCheckError(`inductive ${specInput.name}: ctors must be an array`);
+      }
+      const spec: InductiveSpec = {
+        name: specInput.name,
+        numParams: specInput.numParams,
+        type: toTerm(specInput.type),
+        ctors: specInput.ctors.map((c) => {
+          if (!c || typeof c !== "object") throw new TypeCheckError("constructor spec must be an object");
+          assertDeclName(c.name);
+          return { name: c.name, type: toTerm(c.type) };
+        }),
+      };
+      const info = declareInductive(spec, this.#kernel, (decl) => this.#define(decl));
+      this.#inductives.set(spec.name, info);
     });
   }
 
@@ -658,17 +810,16 @@ export class Environment implements KernelHost {
 
   /** Infers the type of a term. Throws `TypeCheckError` if the term is ill-typed. */
   infer(term: TermInput, ctx: Context = []): Term {
-    this.checkContext(ctx);
-    return this.kernel.infer(toTerm(term), ctx);
+    const canonCtx = this.#checkContext(ctx);
+    return this.#kernel.infer(toTerm(term), canonCtx);
   }
 
   /** Throws `TypeCheckError` unless `term` has type `type`. */
   check(term: TermInput, type: TermInput, ctx: Context = []): void {
     const termNode = toTerm(term);
     const typeNode = toTerm(type);
-    this.checkContext(ctx);
-    this.kernel.inferSort(typeNode, ctx);
-    this.kernel.check(termNode, typeNode, ctx);
+    const canonCtx = this.#checkContext(ctx);
+    this.#kernel.check(termNode, typeNode, canonCtx);
   }
 
   /** True if `term` has type `type`. */
@@ -685,24 +836,27 @@ export class Environment implements KernelHost {
   /** Weak head normal form of a well-typed term. */
   whnf(term: TermInput, ctx: Context = []): Term {
     const termNode = toTerm(term);
-    this.infer(termNode, ctx);
-    return this.kernel.whnf(termNode);
+    const canonCtx = this.#checkContext(ctx);
+    this.#kernel.infer(termNode, canonCtx);
+    return this.#kernel.whnf(termNode, canonCtx);
   }
 
   /** Full normal form of a well-typed term: `Nat.add(nat(2), nat(2))` becomes `nat(4)`. */
   normalize(term: TermInput, ctx: Context = []): Term {
     const termNode = toTerm(term);
-    this.infer(termNode, ctx);
-    return this.kernel.normalize(termNode, ctx);
+    const canonCtx = this.#checkContext(ctx);
+    this.#kernel.infer(termNode, canonCtx);
+    return this.#kernel.normalize(termNode, canonCtx);
   }
 
   /** Definitional equality of two well-typed terms: equal after computation, eta and proof irrelevance. */
   isDefEq(a: TermInput, b: TermInput, ctx: Context = []): boolean {
     const left = toTerm(a);
     const right = toTerm(b);
-    this.infer(left, ctx);
-    this.infer(right, ctx);
-    return this.kernel.isDefEq(left, right, ctx);
+    const canonCtx = this.#checkContext(ctx);
+    this.#kernel.infer(left, canonCtx);
+    this.#kernel.infer(right, canonCtx);
+    return this.#kernel.isDefEq(left, right, canonCtx);
   }
 
   /** Searches for a proof/inhabitant of `goal` and verifies it through `check`, returning `null` if none is found within bounds. */
@@ -712,15 +866,17 @@ export class Environment implements KernelHost {
 
   // ── Private helpers ──
 
-  private define(decl: Declaration): void {
-    if (this.decls.has(decl.name)) throw new TypeCheckError(`"${decl.name}" is already declared`);
-    this.decls.set(decl.name, decl);
+  /** Records an already-checked declaration; redeclaring a name throws `TypeCheckError`. */
+  #define(decl: Declaration): void {
+    assertDeclName(decl.name);
+    if (this.#decls.has(decl.name)) throw new TypeCheckError(`"${decl.name}" is already declared`);
+    this.#decls.set(decl.name, Object.freeze(decl));
   }
 
   /** Runs `action` as a transaction and labels any type error with the declaration it came from. */
-  private guarded(name: string, action: () => void): this {
+  #guarded(name: string, action: () => void): this {
     try {
-      this.transaction(action);
+      this.#transaction(action);
     } catch (error) {
       if (error instanceof TypeCheckError && error.declaration === undefined) {
         error.declaration = name;
@@ -731,19 +887,39 @@ export class Environment implements KernelHost {
     return this;
   }
 
-  private transaction(action: () => void): void {
-    const decls = new Map(this.decls);
-    const inductives = new Map(this.inductives);
+  /**
+   * Restores the declaration and inductive maps if `action` throws, so an inductive whose
+   * constructors were partly defined before a failure leaves nothing behind.
+   */
+  #transaction(action: () => void): void {
+    const decls = new Map(this.#decls);
+    const inductives = new Map(this.#inductives);
     try {
       action();
     } catch (error) {
-      this.decls = decls;
-      this.inductives = inductives;
+      this.#decls = decls;
+      this.#inductives = inductives;
       throw error;
     }
   }
 
-  private checkContext(ctx: Context): void {
-    for (const [i, entry] of ctx.entries()) this.kernel.inferSort(entry.type, ctx.slice(0, i));
+  /** Checks that context names are unique and each entry's type is a valid type under the entries before it. */
+  #checkContext(ctx: Context): Context {
+    if (!Array.isArray(ctx)) throw new TypeCheckError("context must be an array");
+    const seen = new Set<string>();
+    const checked: Local[] = [];
+    for (const entry of ctx) {
+      if (!entry || typeof entry !== "object" || typeof entry.name !== "string" || entry.name.length === 0) {
+        throw new TypeCheckError("context entry must have a non-empty string name");
+      }
+      if (seen.has(entry.name)) {
+        throw new TypeCheckError(`duplicate context variable "${entry.name}"`);
+      }
+      const canonType = toTerm(entry.type);
+      this.#kernel.inferSort(canonType, checked);
+      seen.add(entry.name);
+      checked.push(Object.freeze({ name: entry.name, type: canonType }));
+    }
+    return checked;
   }
 }

@@ -1,7 +1,13 @@
+/**
+ * Pretty-printing of terms as Lean-style source text. Bound variables, stored as de Bruijn indices,
+ * are given readable names that do not capture constants, free variables or outer binders, and
+ * parentheses are inserted only where operator binding strengths require them.
+ */
 import { constants, equals, freeVars, freshName, hasLooseBVar, spine, toTerm } from "./term.js";
 import type { TermInput } from "./term.js";
 import type { Lam, Pi, Term } from "./types.js";
 
+/** Controls how `print` renders a term. Each field is optional and falls back to the default noted on it. */
 export interface PrintOptions {
   /**
    * Print `And a b` as `a ∧ b`, likewise `∨ ¬ ↔ ∃`, and `Nat.succ (… Nat.zero)` as a numeral.
@@ -27,6 +33,7 @@ const AND = 35;
 const NOT = 40;
 const APP = 1024;
 const ATOM = 1025;
+const MAX_PRINT_DEPTH = 2048;
 
 /** Stands for a binder that nothing refers to; it can never equal a real name. */
 const UNUSED = "";
@@ -55,7 +62,10 @@ class Printer {
    * term before the enclosing group ends; `fun`, `∀`, `∃` and `let` run to the end of their group,
    * so they go unparenthesised only where that is true. `names` holds the binders in scope, innermost last.
    */
-  format(t: Term, min: number, open: boolean, names: readonly string[]): string {
+  format(t: Term, min: number, open: boolean, names: readonly string[], depth = 0): string {
+    if (depth > MAX_PRINT_DEPTH) {
+      throw new RangeError(`Term exceeds maximum print nesting depth (${MAX_PRINT_DEPTH})`);
+    }
     switch (t.kind) {
       case "sort":
         if (t.level === 0) return "Prop";
@@ -69,7 +79,7 @@ class Printer {
         if (this.notation && t.name === "Nat.zero" && t.levels.length === 0) return "0";
         return t.levels.length > 0 ? `${t.name}.{${t.levels.join(", ")}}` : t.name;
       case "app":
-        return this.application(t, min, open, names);
+        return this.application(t, min, open, names, depth);
       case "lam": {
         const binders: Array<readonly [name: string, type: Term, scope: readonly string[]]> = [];
         const scope = [...names];
@@ -80,12 +90,21 @@ class Printer {
           scope.push(name);
           body = body.body;
         }
-        return wrap(`fun ${this.group(binders)} => ${this.format(body, 0, true, scope)}`, !open);
+        return wrap(`fun ${this.group(binders, depth + 1)} => ${this.format(body, 0, true, scope, depth + 1)}`, !open);
       }
       case "pi": {
         if (!hasLooseBVar(t.body)) {
-          const left = this.format(t.type, ARROW + 1, false, names);
-          return this.infix(left, this.symbols.arrow, t.body, ARROW, ARROW, min, open, [...names, UNUSED]);
+          const needsParens = ARROW < min;
+          const parts: string[] = [];
+          const curNames = [...names];
+          let cur: Term = t;
+          while (cur.kind === "pi" && !hasLooseBVar(cur.body)) {
+            parts.push(this.format(cur.type, ARROW + 1, false, curNames, depth + 1));
+            curNames.push(UNUSED);
+            cur = cur.body;
+          }
+          parts.push(this.format(cur, ARROW, needsParens || open, curNames, depth + 1));
+          return wrap(parts.join(` ${this.symbols.arrow} `), needsParens);
         }
         const binders: Array<readonly [name: string, type: Term, scope: readonly string[]]> = [];
         const scope = [...names];
@@ -96,39 +115,64 @@ class Printer {
           scope.push(name);
           body = body.body;
         }
-        return wrap(`${this.symbols.forall} ${this.group(binders)}, ${this.format(body, 0, true, scope)}`, !open);
+        return wrap(`${this.symbols.forall} ${this.group(binders, depth + 1)}, ${this.format(body, 0, true, scope, depth + 1)}`, !open);
       }
       case "let": {
-        const name = this.binderName(t, names);
-        const type = this.format(t.type, 0, false, names);
-        const value = this.format(t.value, 0, false, names);
-        return wrap(`let ${name} : ${type} := ${value}; ${this.format(t.body, 0, true, [...names, name])}`, !open);
+        const prefixes: string[] = [];
+        const scope = [...names];
+        let cur: Term = t;
+        while (cur.kind === "let") {
+          const name = this.binderName(cur, scope);
+          const type = this.format(cur.type, 0, false, scope, depth + 1);
+          const value = this.format(cur.value, 0, false, scope, depth + 1);
+          prefixes.push(`let ${name} : ${type} := ${value}; `);
+          scope.push(name);
+          cur = cur.body;
+        }
+        return wrap(`${prefixes.join("")}${this.format(cur, 0, true, scope, depth + 1)}`, !open);
       }
     }
   }
 
-  private application(t: Term, min: number, open: boolean, names: readonly string[]): string {
+  private application(t: Term, min: number, open: boolean, names: readonly string[], depth: number): string {
     const [head, args] = spine(t);
     if (this.notation && head.kind === "const" && head.levels.length === 0) {
       const numeral = this.numeral(t);
       if (numeral !== undefined) return String(numeral);
       const [a, b] = args;
       if (args.length === 2 && a && b) {
-        if (head.name === "And") return this.infix(this.format(a, AND + 1, false, names), this.symbols.and, b, AND, AND, min, open, names);
-        if (head.name === "Or") return this.infix(this.format(a, OR + 1, false, names), this.symbols.or, b, OR, OR, min, open, names);
-        if (head.name === "Iff") return this.infix(this.format(a, IFF + 1, false, names), this.symbols.iff, b, IFF, IFF + 1, min, open, names);
+        if (head.name === "And" || head.name === "Or") {
+          const isAnd = head.name === "And";
+          const prec = isAnd ? AND : OR;
+          const op = isAnd ? this.symbols.and : this.symbols.or;
+          const needsParens = prec < min;
+          const parts: string[] = [this.format(a, prec + 1, false, names, depth + 1)];
+          let cur: Term = b;
+          while (cur.kind === "app") {
+            const [cHead, cArgs] = spine(cur);
+            if (cHead.kind === "const" && cHead.levels.length === 0 && cHead.name === head.name && cArgs.length === 2) {
+              parts.push(this.format(cArgs[0]!, prec + 1, false, names, depth + 1));
+              cur = cArgs[1]!;
+              continue;
+            }
+            break;
+          }
+          parts.push(this.format(cur, prec, needsParens || open, names, depth + 1));
+          return wrap(parts.join(` ${op} `), needsParens);
+        }
+        if (head.name === "Iff") return this.infix(this.format(a, IFF + 1, false, names, depth + 1), this.symbols.iff, b, IFF, IFF + 1, min, open, names, depth + 1);
         if (head.name === "Exists" && b.kind === "lam" && equals(a, b.type)) {
           const name = this.binderName(b, names);
-          const type = this.format(b.type, 0, false, names);
-          return wrap(`${this.symbols.exists} ${name} : ${type}, ${this.format(b.body, 0, true, [...names, name])}`, !open);
+          const type = this.format(b.type, 0, false, names, depth + 1);
+          return wrap(`${this.symbols.exists} ${name} : ${type}, ${this.format(b.body, 0, true, [...names, name], depth + 1)}`, !open);
         }
       }
       if (args.length === 1 && a && head.name === "Not" && !this.asciiOnly) {
         const needsParens = NOT < min;
-        return wrap(`¬${this.format(a, NOT, needsParens || open, names)}`, needsParens);
+        return wrap(`¬${this.format(a, NOT, needsParens || open, names, depth + 1)}`, needsParens);
       }
     }
-    const parts = [this.format(head, APP, false, names), ...args.map((arg) => this.format(arg, ATOM, false, names))];
+    const parts = [this.format(head, APP, false, names, depth + 1), ...args.map((arg) => this.format(arg, ATOM, false, names, depth + 1))];
     for (let i = 1; i < parts.length; i++) {
       // `Type 1` reads as a universe, so a numeral argument right after `Type` needs parentheses.
       if (parts[i - 1] === "Type" && /^[0-9]+$/.test(parts[i]!)) parts[i] = `(${parts[i]})`;
@@ -145,19 +189,20 @@ class Printer {
     min: number,
     open: boolean,
     rightNames: readonly string[],
+    depth: number,
   ): string {
     const needsParens = prec < min;
-    return wrap(`${left} ${op} ${this.format(right, rightMin, needsParens || open, rightNames)}`, needsParens);
+    return wrap(`${left} ${op} ${this.format(right, rightMin, needsParens || open, rightNames, depth)}`, needsParens);
   }
 
   /** One binder is written bare, `x : A`; several are each parenthesised, `(x : A) (y : B)`. */
-  private group(binders: ReadonlyArray<readonly [name: string, type: Term, scope: readonly string[]]>): string {
+  private group(binders: ReadonlyArray<readonly [name: string, type: Term, scope: readonly string[]]>, depth: number): string {
     if (binders.length === 1) {
       const [name, type, scope] = binders[0]!;
       // A bare binder's type is followed by `,` or `=>`, so a type that is itself a binder needs parentheses.
-      return `${name} : ${this.format(type, 0, false, scope)}`;
+      return `${name} : ${this.format(type, 0, false, scope, depth)}`;
     }
-    return binders.map(([name, type, scope]) => `(${name} : ${this.format(type, 0, true, scope)})`).join(" ");
+    return binders.map(([name, type, scope]) => `(${name} : ${this.format(type, 0, true, scope, depth)})`).join(" ");
   }
 
   /** `Nat.succ (Nat.succ Nat.zero)` is 2; anything else is not a numeral. */
